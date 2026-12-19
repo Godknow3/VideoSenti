@@ -1,5 +1,5 @@
-// Independent replay using the boundary candidates retained after NMS.
-// node tools/check_combo.mjs path/to/gt.json path/to/rescore_val_.../validation
+// 用非极大值抑制（NMS）保留的边界候选，独立复核时长惩罚对定位精度的影响。
+// 运行命令 node tools/check_combo.mjs path/to/gt.json path/to/rescore_val_.../validation
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -18,11 +18,13 @@ function replay(db, protocol, boundary, scores) {
       total += segments.length;
       for (const row of boundary.results[id]) {
         if (row.label !== label) continue;
-        const [lo,hi] = row.segment;
-        const penalty = .1 * Math.log(Math.max(1,(hi-lo)/15));
-        const overlaps = segments.map(([a,b], i) => ({
-          i, t: Math.max(0,Math.min(b,hi)-Math.max(a,lo))/(Math.max(b,hi)-Math.min(a,lo))
-        })).sort((a,b)=>b.t-a.t || b.i-a.i);
+        const [startTime, endTime] = row.segment;
+        const penalty = .1 * Math.log(Math.max(1,(endTime-startTime)/15));
+        const overlaps = segments.map(([refStart, refEnd], index) => {
+          const intersection = Math.max(0, Math.min(refEnd, endTime) - Math.max(refStart, startTime));
+          const union = Math.max(refEnd, endTime) - Math.min(refStart, startTime);
+          return {index, tiou: intersection / union};
+        }).sort((a, b) => b.tiou - a.tiou || b.index - a.index);
         predictions.push({id, overlaps, values:[row.score,row.score-penalty]});
         count++;
         if (penalty>0) changed++;
@@ -34,13 +36,14 @@ function replay(db, protocol, boundary, scores) {
       ap[mode].push(levels.map(level=>{
         const matched = new Set();
         const precision = [];
-        for (const [i,row] of ranked.entries()) {
-          const best = row.overlaps.find(x=>x.t>=level && !matched.has(row.id+'/'+x.i));
+        for (const [rank, row] of ranked.entries()) {
+          const best = row.overlaps.find(item => item.tiou >= level && !matched.has(row.id+'/'+item.index));
           if (best) {
-            matched.add(row.id+'/'+best.i);
-            precision.push(matched.size/(i+1));
+            matched.add(row.id+'/'+best.index);
+            precision.push(matched.size/(rank+1));
           }
         }
+        // 从低分到高分取精确率上界，累加后按标注总数归一化。
         let peak=0, area=0;
         for(let i=precision.length-1;i>=0;i--){
           peak=Math.max(peak,precision[i]);

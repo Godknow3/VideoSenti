@@ -1,4 +1,4 @@
-"""Cloud-only TSL-Net inference. Preserve upstream files and log CPU adaptations."""
+"""在云端运行 TSL-Net 推理，保留上游原文件并记录 CPU 适配改动。"""
 import hashlib
 import json
 import os

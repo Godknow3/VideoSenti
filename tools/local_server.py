@@ -1,4 +1,4 @@
-"""CPU-only upload service. One job at a time, bound to loopback."""
+"""在本机回环地址接收上传任务，用 CPU 逐个处理。"""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os

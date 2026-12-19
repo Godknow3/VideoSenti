@@ -1,9 +1,8 @@
-"""Build the VideoSenti paper figures from saved logs and validation predictions.
+"""用已保存的实验日志和预测结果绘制 VideoSenti 图表。
 
-From the project root:
-    python -B tools/plot_experiments.py
-Use --output to send the PNGs to another folder, or --dpi 110 for a quick preview.
-No training or Internet connection is needed.
+在项目根目录运行 python -B tools/plot_experiments.py。
+用 --output 指定 PNG 输出目录，用 --dpi 110 快速预览。
+绘图可离线完成，无需重新训练。
 """
 
 import argparse
@@ -164,7 +163,7 @@ def sensitivity(rows):
 
 
 def match_ranks():
-    """First matching rank per annotation at tIoU >= .20, with both classes ranked together."""
+    """将正负两类预测一起排序，记录每条标注首次匹配到同类且 tIoU ≥ 0.20 的预测名次。"""
     ids = read_json(RESULTS / "real_t4/B/splits.json")["val"]
     protocol = read_json(SWEEP / "protocol.json")
     assert (
@@ -188,14 +187,14 @@ def match_ranks():
         )
         ranked = [sorted(group, key=lambda row: -row["score"]) for group in (old, new)]
         for i, target in enumerate(gt[vid]["annotations"], 1):
-            a, b = map(float, target["segment"])
+            gt_start, gt_end = map(float, target["segment"])
             rec = dict(
                 video=vid,
                 annotation=i,
                 label=target["label"],
-                start=a,
-                end=b,
-                short=b - a < 5,
+                start=gt_start,
+                end=gt_end,
+                short=gt_end - gt_start < 5,
             )
             for name, group in zip(("original", "duration15"), ranked):
                 rec[name + "_rank"] = None
@@ -203,12 +202,12 @@ def match_ranks():
                 for rank, item in enumerate(group, 1):
                     if item["label"] != target["label"]:
                         continue
-                    lo, hi = item["segment"]
-                    intersection = max(0.0, min(b, hi) - max(a, lo))
-                    tiou = intersection / (b - a + hi - lo - intersection)
+                    pred_start, pred_end = item["segment"]
+                    intersection = max(0.0, min(gt_end, pred_end) - max(gt_start, pred_start))
+                    tiou = intersection / (gt_end - gt_start + pred_end - pred_start - intersection)
                     if tiou >= 0.2:
                         rec[name + "_rank"] = rank
-                        rec[name + "_start"], rec[name + "_end"] = lo, hi
+                        rec[name + "_start"], rec[name + "_end"] = pred_start, pred_end
                         rec[name + "_tiou"] = tiou
                         break
             assert (rec["original_rank"] is None) == (rec["duration15_rank"] is None)
@@ -272,7 +271,7 @@ def coverage(records, rows):
 
 
 def test_coverage():
-    """Summarise the archived Top-10 diagnostics; no new predictions or threshold selection."""
+    """按标注时长汇总测试集已保存的前十名预测匹配情况。"""
     source = RESULTS / "real_t4/B_test"
     cases = read_json(source / "case_diagnostics.json")
     assert set(c["video"] for c in cases) == set(
@@ -285,16 +284,19 @@ def test_coverage():
             "annotations"
         ]
         for match in case["matches"]:
-            a, b = map(float, match["annotation"]["segment"])
+            gt_start, gt_end = map(float, match["annotation"]["segment"])
             det = match["detection"]
             if det:
                 assert match["annotation"]["label"] == det["label"]
-                lo, hi = map(float, det["segment"])
-                tiou = max(0, min(b, hi) - max(a, lo)) / (max(b, hi) - min(a, lo))
+                pred_start, pred_end = map(float, det["segment"])
+                tiou = (
+                    max(0, min(gt_end, pred_end) - max(gt_start, pred_start))
+                    / (max(gt_end, pred_end) - min(gt_start, pred_start))
+                )
                 assert np.isclose(tiou, match["tiou"])
             else:
                 assert match["tiou"] == 0
-            groups["<5s" if b - a < 5 else ">=5s"].append(match)
+            groups["<5s" if gt_end - gt_start < 5 else ">=5s"].append(match)
     groups["all"] = groups["<5s"] + groups[">=5s"]
     assert len(groups["all"]) == 584
     with (EVIDENCE / "test_top10_by_duration.csv").open(
@@ -324,7 +326,7 @@ def test_coverage():
 
 
 def case_boundaries():
-    """Show actual positive responses and the four matched proposals in test video 283."""
+    """绘制测试视频 283 的正向情感响应和四个匹配的候选片段。"""
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
 

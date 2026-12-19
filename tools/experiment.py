@@ -1,4 +1,4 @@
-"""Run one stage, retain unmodified subprocess output, and verify saved files."""
+"""执行单个实验阶段，原样记录子进程输出，并校验结果文件。"""
 import argparse
 import hashlib
 import json

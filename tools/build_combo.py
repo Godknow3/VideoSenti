@@ -1,4 +1,4 @@
-"""Build the CPU-only cached-response Colab replay."""
+"""生成在 Colab CPU 上用缓存响应验证组合评分的笔记本。"""
 from build_notebooks import notebook, bundle
 
 notebook('05_Combo_CPU.ipynb', [

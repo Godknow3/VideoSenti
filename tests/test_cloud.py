@@ -15,7 +15,7 @@ from transformer import TransformerEncoder
 class CloudTests(unittest.TestCase):
     def test_matched_archive_lengths(self):
         from tools.dataset import SPECS, NAMES
-        # ZIP64 EOCD position in part_02 plus 56-byte record, locator and EOCD.
+        # 根据第二卷中的 ZIP64 目录结束记录位置，加上 56 字节的记录、定位器和 EOCD 长度。
         self.assertEqual(sum(n for n,_ in SPECS), 0x5b9572a2a+56+20+22)
         self.assertNotEqual(NAMES[0], "VideoSenti.zip.part_00")
 
@@ -120,8 +120,8 @@ class CloudTests(unittest.TestCase):
         import struct
         from tools.extract_data import _repair_wrapped_offsets
 
-        # Build a small valid ZIP, then shift its central directory + EOCD past 2 * 2^32
-        # with 32-bit wrapped EOCD offset_cd, reproducing macOS ditto >4 GiB archives.
+        # 将小型 ZIP 的中央目录和 EOCD 虚拟后移 8 GiB，模拟 macOS ditto 生成的大文件。
+        # 目录偏移只写入低 32 位，用于检验偏移回绕后的读取。
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("VideoSenti/features/train/rgb/a.npy", b"hello_chunk0")
@@ -133,10 +133,10 @@ class CloudTests(unittest.TestCase):
         local_blob = raw_zip[:cd_off]
         cd_blob = raw_zip[cd_off:eocd_pos]
 
-        shift = 2 << 32  # 8 GiB virtual offset for Central Directory
-        virtual_cd_off = shift + cd_off
-        eocd[16:20] = struct.pack("<I", virtual_cd_off & 0xFFFFFFFF)
-        virtual_total = virtual_cd_off + len(cd_blob) + len(eocd)
+        shift = 2 << 32  # 中央目录的虚拟偏移量。
+        virtual_central_offset = shift + cd_off
+        eocd[16:20] = struct.pack("<I", virtual_central_offset & 0xFFFFFFFF)
+        virtual_size = virtual_central_offset + len(cd_blob) + len(eocd)
 
         class SparseStream(io.RawIOBase):
             def __init__(self):
@@ -145,22 +145,22 @@ class CloudTests(unittest.TestCase):
             def seekable(self): return True
             def tell(self): return self.pos
             def seek(self, off, whence=0):
-                base = (0, self.pos, virtual_total)[whence]
+                base = (0, self.pos, virtual_size)[whence]
                 self.pos = base + off
                 return self.pos
             def readinto(self, b):
-                if self.pos >= virtual_total:
+                if self.pos >= virtual_size:
                     return 0
-                n = min(len(b), virtual_total - self.pos)
+                n = min(len(b), virtual_size - self.pos)
                 out = bytearray(n)
                 for i in range(n):
                     p = self.pos + i
                     if p < len(local_blob):
                         out[i] = local_blob[p]
-                    elif virtual_cd_off <= p < virtual_cd_off + len(cd_blob):
-                        out[i] = cd_blob[p - virtual_cd_off]
-                    elif p >= virtual_cd_off + len(cd_blob):
-                        out[i] = eocd[p - (virtual_cd_off + len(cd_blob))]
+                    elif virtual_central_offset <= p < virtual_central_offset + len(cd_blob):
+                        out[i] = cd_blob[p - virtual_central_offset]
+                    elif p >= virtual_central_offset + len(cd_blob):
+                        out[i] = eocd[p - (virtual_central_offset + len(cd_blob))]
                 b[:n] = out
                 self.pos += n
                 return n
@@ -169,7 +169,7 @@ class CloudTests(unittest.TestCase):
             with self.assertRaises(zipfile.BadZipFile):
                 zf.read("VideoSenti/features/train/rgb/a.npy")
         with io.BufferedReader(SparseStream()) as stream, zipfile.ZipFile(stream) as zf:
-            _repair_wrapped_offsets(zf, stream, virtual_total)
+            _repair_wrapped_offsets(zf, stream, virtual_size)
             self.assertEqual(zf.read("VideoSenti/features/train/rgb/a.npy"), b"hello_chunk0")
             self.assertEqual(zf.read("VideoSenti/features/train/img/a.npy"), b"world_chunk1")
 
@@ -194,8 +194,5 @@ class CloudTests(unittest.TestCase):
             self.assertFalse(target.with_suffix(".pt.tmp").exists())
             loaded = train_main.torch.load(target, map_location="cpu", weights_only=False)
             self.assertEqual(loaded, {"step": 100, "ok": True})
-
-
-
 
 

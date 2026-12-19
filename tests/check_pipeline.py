@@ -1,4 +1,4 @@
-"""CPU-only end-to-end check, no downloaded data or cloud calls."""
+"""在 CPU 上用模拟数据验证完整流程，全程离线运行。"""
 import sys
 from pathlib import Path
 import tempfile
@@ -24,7 +24,7 @@ if __name__ == '__main__':
         stage(out,data,'B','cpu',2)
         stage(out,data,'B_s4','cpu')
         stage(out,data,'B_test','cpu')
-        assert [r['step'] for r in json.loads((out/'B/training_monitor.json').read_text())['history']] == [1,2]
+        assert [record['step'] for record in json.loads((out/'B/training_monitor.json').read_text())['history']] == [1,2]
         from tools.report import report
         report(out,data,synthetic=True)
 

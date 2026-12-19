@@ -1,4 +1,4 @@
-"""Experimental RGB/log-Mel/face frontend. All decoding stays local."""
+"""在本机解码视频，提取 RGB、对数梅尔频谱和人脸特征，供实验性推理使用。"""
 import os
 import shutil
 import hashlib
@@ -30,65 +30,65 @@ WEIGHTS = {
 
 
 def state(name):
-    p = ROOT/'weights'/name
-    with p.open('rb') as f:
+    weights_path = ROOT/'weights'/name
+    with weights_path.open('rb') as weights_file:
         if hasattr(hashlib, 'file_digest'):
-            digest = hashlib.file_digest(f, 'sha256').hexdigest()
+            digest = hashlib.file_digest(weights_file, 'sha256').hexdigest()
         else:
-            h = hashlib.sha256()
-            for chunk in iter(lambda: f.read(8 << 20), b''):
-                h.update(chunk)
-            digest = h.hexdigest()
+            hasher = hashlib.sha256()
+            for chunk in iter(lambda: weights_file.read(8 << 20), b''):
+                hasher.update(chunk)
+            digest = hasher.hexdigest()
         if digest != WEIGHTS[name]:
             raise ValueError('权重校验失败 '+name)
-    return torch.load(p, map_location='cpu', weights_only=True)
+    return torch.load(weights_path, map_location='cpu', weights_only=True)
 
 
 def face_embedding(images, w):
-    # Reconstruct the convolutional and residual blocks from the BS32 checkpoint.
+    # 按 BS32 权重文件中的层名还原卷积块和残差块。
     def conv(x, prefix, bn, stride=1, padding=1):
-        z=F.conv2d(x,w[prefix+'.weight'],w[prefix+'.bias'],stride,padding)
-        return F.batch_norm(z,*(w[bn+'.'+key] for key in ('running_mean','running_var','weight','bias')))
-    x=images
+        convolved=F.conv2d(x,w[prefix+'.weight'],w[prefix+'.bias'],stride,padding)
+        return F.batch_norm(convolved,*(w[bn+'.'+key] for key in ('running_mean','running_var','weight','bias')))
+    features=images
     for i in '123':
-        x=F.max_pool2d(F.relu(conv(x,'conv'+i,'bn'+i)),2)
-    z=x.mean((2,3))
-    z=F.linear(F.relu(F.linear(z,w['se.fc.0.weight'])),w['se.fc.2.weight'])
-    x=x*z.sigmoid()[:,:,None,None]
+        features=F.max_pool2d(F.relu(conv(features,'conv'+i,'bn'+i)),2)
+    branch_output=features.mean((2,3))
+    branch_output=F.linear(F.relu(F.linear(branch_output,w['se.fc.0.weight'])),w['se.fc.2.weight'])
+    features=features*branch_output.sigmoid()[:,:,None,None]
     for i in '123':
-        p='res_block'+i+'.'
-        z=F.relu(conv(x,p+'conv1',p+'bn1',2))
-        z=conv(z,p+'conv2',p+'bn2')
-        x=F.relu(z+conv(x,p+'shortcut.0',p+'shortcut.1',2,0))
-    x=x.mean((2,3))
+        prefix='res_block'+i+'.'
+        branch_output=F.relu(conv(features,prefix+'conv1',prefix+'bn1',2))
+        branch_output=conv(branch_output,prefix+'conv2',prefix+'bn2')
+        features=F.relu(branch_output+conv(features,prefix+'shortcut.0',prefix+'shortcut.1',2,0))
+    features=features.mean((2,3))
     for i in '123':
-        x=F.relu(F.linear(x,w['fc'+i+'.weight'],w['fc'+i+'.bias']))
-    return x
+        features=F.relu(F.linear(features,w['fc'+i+'.weight'],w['fc'+i+'.bias']))
+    return features
 
 
 def audio_features(path, fps, n):
-    # Approximate upstream log-Mel using Slaney-normalized triangular filters.
-    sr=round(fps*2048)
+    # 用 Slaney 归一化的三角滤波器组近似复现原始对数梅尔频谱。
+    sample_rate=round(fps*2048)
     cmd=[binary('ffmpeg'),'-v','error','-nostdin','-protocol_whitelist','file,pipe','-f','mov','-i',str(path),
-         '-map','0:a:0','-t',str(n*16/fps),'-ac','1','-ar',str(sr),'-f','f32le','pipe:1']
+         '-map','0:a:0','-t',str(n*16/fps),'-ac','1','-ar',str(sample_rate),'-f','f32le','pipe:1']
     raw=subprocess.check_output(cmd,timeout=150)
     audio=np.frombuffer(raw,dtype='<f4')
     if not len(audio):
         raise ValueError('视频需要音轨')
     audio=torch.from_numpy(audio.copy())
-    freq=np.linspace(0,sr/2,1025)
-    logstep=np.log(6.4)/27
-    mel=np.linspace(0,15+np.log(sr/2000)/logstep,62)
-    edges=np.where(mel<15,mel*200/3,1000*np.exp(logstep*(mel-15)))
-    ramps=edges[:,None]-freq
-    diff=np.diff(edges)[:,None]
-    filters=np.maximum(0,np.minimum(-ramps[:-2]/diff[:-1],ramps[2:]/diff[1:]))
-    filters*=2/(edges[2:]-edges[:-2])[:,None]
+    bin_hz=np.linspace(0,sample_rate/2,1025)
+    log_step=np.log(6.4)/27
+    mel=np.linspace(0,15+np.log(sample_rate/2000)/log_step,62)
+    edges_hz=np.where(mel<15,mel*200/3,1000*np.exp(log_step*(mel-15)))
+    ramps=edges_hz[:,None]-bin_hz
+    band_widths=np.diff(edges_hz)[:,None]
+    filters=np.maximum(0,np.minimum(-ramps[:-2]/band_widths[:-1],ramps[2:]/band_widths[1:]))
+    filters*=2/(edges_hz[2:]-edges_hz[:-2])[:,None]
     spectrum=torch.stft(audio,2048,1024,window=torch.hann_window(2048),pad_mode='constant',
                         return_complex=True).abs().square()
-    db=10*(torch.tensor(filters,dtype=torch.float32)@spectrum).clamp_min(1e-10).log10()
-    db=db.clamp_min(db.max()-80).T.numpy()
-    return np.pad(db,((0,max(0,n*32-len(db))),(0,0)),mode='edge')[:n*32].reshape(n,32,60)
+    mel_db=10*(torch.tensor(filters,dtype=torch.float32)@spectrum).clamp_min(1e-10).log10()
+    mel_db=mel_db.clamp_min(mel_db.max()-80).T.numpy()
+    return np.pad(mel_db,((0,max(0,n*32-len(mel_db))),(0,0)),mode='edge')[:n*32].reshape(n,32,60)
 
 
 def probe(path):
@@ -112,48 +112,60 @@ def extract(path, out, progress=print):
     torch.set_num_threads(min(8,torch.get_num_threads()))
     cv2.setNumThreads(1)
     seconds,fps=probe(path)
-    model=InceptionI3d(400)
-    model.load_state_dict(state('rgb_imagenet.pt'))
-    model.eval()
-    face=state('ResEmoteNetBS32.pth')
+    rgb_model=InceptionI3d(400)
+    rgb_model.load_state_dict(state('rgb_imagenet.pt'))
+    rgb_model.eval()
+    face_weights=state('ResEmoteNetBS32.pth')
     detector=cv2.CascadeClassifier(cv2.data.haarcascades+'haarcascade_frontalface_default.xml')
     cmd=[binary('ffmpeg'),'-v','error','-nostdin','-protocol_whitelist','file,pipe','-f','mov','-i',str(path),
          '-map','0:v:0','-an','-t',str(seconds),'-vf',f'fps={fps},scale=224:224:force_original_aspect_ratio=increase,crop=224:224',
          '-pix_fmt','rgb24','-f','rawvideo','pipe:1']
-    visual,faces,positions=[],[],[]
-    size=16*224*224*3
-    with subprocess.Popen(cmd,stdout=subprocess.PIPE) as p:
+    visual,faces,face_indices=[],[],[]
+    bytes_per_clip=16*224*224*3
+    with subprocess.Popen(cmd,stdout=subprocess.PIPE) as decoder:
         try:
             while True:
-                buf=p.stdout.read(size*4)
-                if not buf: break
-                frames=np.frombuffer(buf,np.uint8).reshape(-1,224,224,3)
+                frame_bytes=decoder.stdout.read(bytes_per_clip*4)
+                if not frame_bytes: break
+                frames=np.frombuffer(frame_bytes,np.uint8).reshape(-1,224,224,3)
                 if len(frames)%16:
                     frames=np.pad(frames,((0,16-len(frames)%16),(0,0),(0,0),(0,0)),mode='edge')
                 clips=frames.reshape(-1,16,224,224,3)
-                x=torch.from_numpy(clips.copy()).permute(0,4,1,2,3).float()/127.5-1
-                visual.extend(model.extract_features(x).flatten(1).numpy())
+                # 把每段 16 帧的 RGB 数据转为模型要求的 [批量, 通道, 时间, 高, 宽]。
+                input_batch=torch.from_numpy(clips.copy()).permute(0,4,1,2,3).float()/127.5-1
+                visual.extend(rgb_model.extract_features(input_batch).flatten(1).numpy())
                 crops=[]
+                # 每段取第 9 帧检测人脸。检测到多张脸时保留面积最大的一张。
                 for frame in clips[:,8]:
-                    g=cv2.cvtColor(frame,cv2.COLOR_RGB2GRAY)
-                    boxes=detector.detectMultiScale(g,1.1,5,minSize=(26,26))
+                    gray=cv2.cvtColor(frame,cv2.COLOR_RGB2GRAY)
+                    boxes=detector.detectMultiScale(gray,1.1,5,minSize=(26,26))
                     if len(boxes):
-                        x0,y0,w,h=max(boxes,key=lambda a:a[2]*a[3])
-                        positions.append(len(faces))
-                        crops.append(cv2.resize(g[y0:y0+h,x0:x0+w],(64,64)))
+                        x0,y0,width,height=max(boxes,key=lambda a:a[2]*a[3])
+                        face_indices.append(len(faces))
+                        crops.append(cv2.resize(gray[y0:y0+height,x0:x0+width],(64,64)))
                     faces.append(np.zeros(256,dtype=np.float32))
+                # 只对检测到的人脸计算特征，其余时间步保留零向量。
                 if crops:
-                    x=torch.from_numpy(np.stack(crops)).float()[:,None].repeat(1,3,1,1)/127.5-1
-                    for j,v in zip(positions[-len(crops):],face_embedding(x,face).numpy()):
-                        faces[j]=v
+                    input_batch = (
+                        torch.from_numpy(np.stack(crops)).float()[:, None].repeat(1, 3, 1, 1)
+                        / 127.5 - 1
+                    )
+                    for step, embedding in zip(
+                        face_indices[-len(crops):], face_embedding(input_batch, face_weights).numpy()
+                    ):
+                        faces[step] = embedding
                 progress(f'提取特征 {min(seconds,len(visual)*16/fps):.1f} / {seconds:.1f} 秒')
         finally:
-            p.stdout.close()
-        if p.wait() or not visual: raise ValueError('视频解码失败')
-    n=len(visual)
-    audio=audio_features(path,fps,n)
-    np.savez(out/'features.npz',rgb=visual,face=faces,audio=audio,fps=fps,seconds=seconds,face_hits=len(positions))
-    progress(f'完成 {n} 个时间步，人脸检测命中 {len(positions)} 步')
+            decoder.stdout.close()
+        if decoder.wait() or not visual:
+            raise ValueError('视频解码失败')
+    num_steps = len(visual)
+    audio = audio_features(path, fps, num_steps)
+    np.savez(
+        out / 'features.npz', rgb=visual, face=faces, audio=audio,
+        fps=fps, seconds=seconds, face_hits=len(face_indices)
+    )
+    progress(f'完成 {num_steps} 个时间步，人脸检测命中 {len(face_indices)} 步')
 
 
 if __name__=='__main__':

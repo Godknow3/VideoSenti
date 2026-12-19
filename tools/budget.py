@@ -1,4 +1,4 @@
-"""Estimate remaining Colab work from the single-video GPU pilot."""
+"""根据单视频 GPU 试跑结果，估算后续训练和评测的耗时及 Colab 计算单元用量。"""
 import math
 
 
@@ -11,7 +11,7 @@ def estimate(steps, rate, available, seconds, elapsed, peak, val_size, test_size
     overhead = elapsed - sum(seconds)
     if overhead <= 0:
         raise ValueError("Pilot elapsed time must include validation")
-    # Each optimizer step accumulates gradients over eight videos.
+    # 每累积 8 个视频的梯度，优化器更新一次参数。
     per_run = steps * 8 * max(seconds) + math.ceil(steps / 20) * overhead
     extra = 3 * overhead * (1 + test_size / val_size)
     hours = (3 * per_run + extra) * 1.25 / 3600

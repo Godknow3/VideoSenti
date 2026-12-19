@@ -1,4 +1,4 @@
-"""One-factor validation sweeps. Run from the project root with python -m tools.sensitivity."""
+"""在验证集上逐项调整阈值。在项目根目录运行 python -m tools.sensitivity。"""
 import argparse
 import csv
 from pathlib import Path
@@ -24,13 +24,13 @@ def coverage(predictions, db):
         top = sorted(rows, key=lambda x: -x["score"])[:10]
         lengths.extend(x["segment"][1]-x["segment"][0] for x in top)
         for gt in db[vid]["annotations"]:
-            a, b = map(float, gt["segment"])
-            group = int(b-a >= 5)
+            gt_start, gt_end = map(float, gt["segment"])
+            group = int(gt_end-gt_start >= 5)
             total[group] += 1
             for row in top:
-                lo, hi = row["segment"]
-                overlap = max(0., min(hi,b)-max(lo,a))
-                if row["label"] == gt["label"] and overlap/(b-a+hi-lo-overlap) >= .2:
+                pred_start, pred_end = row["segment"]
+                overlap = max(0., min(pred_end,gt_end)-max(pred_start,gt_start))
+                if row["label"] == gt["label"] and overlap/(gt_end-gt_start+pred_end-pred_start-overlap) >= .2:
                     covered[group] += 1
                     break
     if total != [79,136]:

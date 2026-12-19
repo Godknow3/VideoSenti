@@ -10,7 +10,7 @@ VideoSenti 用视频画面、音频和人脸三路特征定位正向与负向情
 - 根目录与 `data/` 下共 11 个 Notebook，保留可执行单元，清除了历史运行输出。优先使用 `01_Prepare.ipynb`、`02_Audit.ipynb`、`03_Train.ipynb`。
 - `VideoSenti.html` 可离线查看已内嵌的测试预测。同步回放需要相应视频。
 
-当前代码快照独立于训练文件。模型文件按下表目录保存在单独的私有模型仓库。原始视频、特征、论文、实验存档和本机环境未放入本仓库。
+模型文件按下表目录保存在单独的私有模型仓库。代码仓库不包含原始视频、特征、实验存档和本机环境。
 
 ## 运行环境与检查
 
@@ -43,6 +43,4 @@ python -B tools/serve_demo.py --weights weights/continuous-smooth/model_seed_123
 
 原始 MP4 推理还需要 OpenCV、FFmpeg 与 FFprobe、`third_party/i3d/pytorch_i3d.py`、`weights/rgb_imagenet.pt` 和 `weights/ResEmoteNetBS32.pth`。这条路径在本地重建特征，正式评测使用已有特征。
 
-## 参考
-
-三路特征融合与点监督方法见 [Face-Guided Sentiment Boundary Enhancement for Weakly-Supervised Temporal Sentiment Localization](https://arxiv.org/abs/2603.14750)。评测代码保留 ActivityNet 的来源注释。原始数据、外部模型和第三方实现遵循各自的使用条件。
+原始数据、外部模型和第三方实现遵循各自的使用条件。

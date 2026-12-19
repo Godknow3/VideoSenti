@@ -1,5 +1,4 @@
 import json
-# import urllib2
 
 import numpy as np
 import pandas as pd
@@ -7,9 +6,9 @@ import pandas as pd
 from .utils_eval import get_blocked_videos
 from .utils_eval import interpolated_prec_rec
 
+
 class ANETclassification(object):
     GROUND_TRUTH_FIELDS = ['database']
-    # GROUND_TRUTH_FIELDS = ['database', 'taxonomy', 'version']
     PREDICTION_FIELDS = ['results', 'version', 'external_data']
 
     def __init__(self, ground_truth_filename=None, prediction_filename=None,
@@ -29,217 +28,143 @@ class ANETclassification(object):
         self.ap = None
         self.hit_at_k = None
         self.check_status = check_status
-        # Retrieve blocked videos from server.
+        # 按需排除服务器标记为不可用的视频。
         if self.check_status:
             self.blocked_videos = get_blocked_videos()
         else:
             self.blocked_videos = list()
-        # Import ground truth and predictions.
+        # 先从标注建立类别编号，再用相同的编号读取预测。
         self.ground_truth, self.activity_index = self._import_ground_truth(
             ground_truth_filename)
         self.prediction = self._import_prediction(prediction_filename)
 
         if self.verbose:
             print('[INIT] Loaded annotations from {} subset.'.format(subset))
-            nr_gt = len(self.ground_truth)
-            print('\tNumber of ground truth instances: {}'.format(nr_gt))
-            nr_pred = len(self.prediction)
-            print('\tNumber of predictions: {}'.format(nr_pred))
+            annotation_count = len(self.ground_truth)
+            print('\tNumber of ground truth instances: {}'.format(annotation_count))
+            prediction_count = len(self.prediction)
+            print('\tNumber of predictions: {}'.format(prediction_count))
 
     def _import_ground_truth(self, ground_truth_filename):
-        """Reads ground truth file, checks if it is well formatted, and returns
-           the ground truth instances and the activity classes.
-        Parameters
-        ----------
-        ground_truth_filename : str
-            Full path to the ground truth json file.
-        Outputs
-        -------
-        ground_truth : df
-            Data frame containing the ground truth instances.
-        activity_index : dict
-            Dictionary containing class index.
-        """
+        """读取指定子集的标注，按视频和类别去重，返回标注表与类别编号。"""
         with open(ground_truth_filename, 'r') as fobj:
             data = json.load(fobj)
-        # Checking format
         if not all([field in data.keys() for field in self.gt_fields]):
             raise IOError('Please input a valid ground truth file.')
 
-        # Initialize data frame
-        activity_index, cidx = {}, 0
-        video_lst, label_lst = [], []
-        for videoid, v in data['database'].items():
-            if self.subset != v['subset']:
+        activity_index, class_id = {}, 0
+        video_ids, class_ids = [], []
+        for video_id, video_info in data['database'].items():
+            if self.subset != video_info['subset']:
                 continue
-            if videoid in self.blocked_videos:
+            if video_id in self.blocked_videos:
                 continue
-            for ann in v['annotations']:
-                if ann['label'] not in activity_index:
-                    activity_index[ann['label']] = cidx
-                    cidx += 1
-                video_lst.append(videoid)
-                label_lst.append(activity_index[ann['label']])
-        ground_truth = pd.DataFrame({'video-id': video_lst,
-                                     'label': label_lst})
+            for annotation in video_info['annotations']:
+                if annotation['label'] not in activity_index:
+                    activity_index[annotation['label']] = class_id
+                    class_id += 1
+                video_ids.append(video_id)
+                class_ids.append(activity_index[annotation['label']])
+        ground_truth = pd.DataFrame({'video-id': video_ids,
+                                     'label': class_ids})
         ground_truth = ground_truth.drop_duplicates().reset_index(drop=True)
         return ground_truth, activity_index
 
     def _import_prediction(self, prediction_filename):
-        """Reads prediction file, checks if it is well formatted, and returns
-           the prediction instances.
-        Parameters
-        ----------
-        prediction_filename : str
-            Full path to the prediction json file.
-        Outputs
-        -------
-        prediction : df
-            Data frame containing the prediction instances.
-        """
+        """读取预测结果，用标注中的类别编号记录各视频的预测分数。"""
         with open(prediction_filename, 'r') as fobj:
             data = json.load(fobj)
-        # Checking format...
         if not all([field in data.keys() for field in self.pred_fields]):
             raise IOError('Please input a valid prediction file.')
 
-        # Initialize data frame
-        video_lst, label_lst, score_lst = [], [], []
-        for videoid, v in data['results'].items():
-            if videoid in self.blocked_videos:
+        video_ids, class_ids, scores = [], [], []
+        for video_id, predictions in data['results'].items():
+            if video_id in self.blocked_videos:
                 continue
-            for result in v:
+            for result in predictions:
                 label = self.activity_index[result['label']]
-                video_lst.append(videoid)
-                label_lst.append(label)
-                score_lst.append(result['score'])
-        prediction = pd.DataFrame({'video-id': video_lst,
-                                   'label': label_lst,
-                                   'score': score_lst})
+                video_ids.append(video_id)
+                class_ids.append(label)
+                scores.append(result['score'])
+        prediction = pd.DataFrame({'video-id': video_ids,
+                                   'label': class_ids,
+                                   'score': scores})
         return prediction
 
     def wrapper_compute_average_precision(self):
-        """Computes average precision for each class in the subset.
-        """
+        """分别计算当前子集中各类别的平均精度（AP）。"""
         ap = np.zeros(len(self.activity_index.items()))
-        for activity, cidx in self.activity_index.items():
-            gt_idx = self.ground_truth['label'] == cidx
-            pred_idx = self.prediction['label'] == cidx
-            ap[cidx] = compute_average_precision_classification(
-                self.ground_truth.loc[gt_idx].reset_index(drop=True),
-                self.prediction.loc[pred_idx].reset_index(drop=True))
+        for _class_name, class_id in self.activity_index.items():
+            reference_mask = self.ground_truth['label'] == class_id
+            prediction_mask = self.prediction['label'] == class_id
+            ap[class_id] = compute_average_precision_classification(
+                self.ground_truth.loc[reference_mask].reset_index(drop=True),
+                self.prediction.loc[prediction_mask].reset_index(drop=True))
         return ap
 
     def evaluate(self):
-        """Evaluates a prediction file. For the detection task we measure the
-        interpolated mean average precision to measure the performance of a
-        method.
-        """
+        """返回各类别的 AP 及其算术平均值（mAP）。"""
         ap = self.wrapper_compute_average_precision()
-        # hit_at_k = compute_video_hit_at_k(self.ground_truth,
-        #                                   self.prediction, top_k=self.top_k)
-        # avg_hit_at_k = compute_video_hit_at_k(
-        #     self.ground_truth, self.prediction, top_k=self.top_k, avg=True)
         if self.verbose:
             print('[RESULTS] Performance on ActivityNet untrimmed video '
                    'classification task.')
             print('\tMean Average Precision: {}'.format(ap.mean()))
-            # print('\tHit@{}: {}'.format(self.top_k, hit_at_k))
-            # print('\tAvg Hit@{}: {}'.format(self.top_k, avg_hit_at_k))
         self.ap = ap
         self.mAP = ap.mean()
-        # self.hit_at_k = hit_at_k
-        # self.avg_hit_at_k = avg_hit_at_k
-
         return self.ap, self.mAP
 
-################################################################################
-# Metrics
-################################################################################
 
 def compute_average_precision_classification(ground_truth, prediction):
-    """Compute average precision (classification task) between ground truth and
-    predictions data frames. If multiple predictions occurs for the same
-    predicted segment, only the one with highest score is matched as
-    true positive. This code is greatly inspired by Pascal VOC devkit.
-    Parameters
-    ----------
-    ground_truth : df
-        Data frame containing the ground truth instances.
-        Required fields: ['video-id']
-    prediction : df
-        Data frame containing the prediction instances.
-        Required fields: ['video-id, 'score']
-    Outputs
-    -------
-    ap : float
-        Average precision score.
-    """
-    npos = float(len(ground_truth))
-    lock_gt = np.ones(len(ground_truth)) * -1
-    # Sort predictions by decreasing score order.
-    sort_idx = prediction['score'].values.argsort()[::-1]
-    prediction = prediction.loc[sort_idx].reset_index(drop=True)
+    """按视频匹配同一类别的标注和预测，计算插值平均精度。
+    标注表包含 video-id 和 label，预测表还需提供 score。"""
+    reference_count = float(len(ground_truth))
+    matched_rank = np.ones(len(ground_truth)) * -1
+    # 按置信度从高到低匹配，同一视频的同类标注只能命中一次。
+    score_order = prediction['score'].values.argsort()[::-1]
+    prediction = prediction.loc[score_order].reset_index(drop=True)
 
-    # Initialize true positive and false positive vectors.
-    tp = np.zeros(len(prediction))
-    fp = np.zeros(len(prediction))
+    true_positives = np.zeros(len(prediction))
+    false_positives = np.zeros(len(prediction))
 
-    # Assigning true positive to truly grount truth instances.
-    for idx in range(len(prediction)):
-        this_pred = prediction.loc[idx]
-        gt_idx = ground_truth['video-id'] == this_pred['video-id']
-        # Check if there is at least one ground truth in the video associated.
-        if not gt_idx.any():
-            fp[idx] = 1
+    for rank in range(len(prediction)):
+        candidate = prediction.loc[rank]
+        reference_mask = ground_truth['video-id'] == candidate['video-id']
+        if not reference_mask.any():
+            false_positives[rank] = 1
             continue
-        this_gt = ground_truth.loc[gt_idx].reset_index()
-        if lock_gt[this_gt['index']] >= 0:
-            fp[idx] = 1
+        video_references = ground_truth.loc[reference_mask].reset_index()
+        if matched_rank[video_references['index']] >= 0:
+            false_positives[rank] = 1
         else:
-            tp[idx] = 1
-            lock_gt[this_gt['index']] = idx
+            true_positives[rank] = 1
+            matched_rank[video_references['index']] = rank
 
-    # Computing prec-rec
-    tp = np.cumsum(tp).astype(float)
-    fp = np.cumsum(fp).astype(float)
-    rec = tp / npos
-    prec = tp / (tp + fp)
-    return interpolated_prec_rec(prec, rec)
+    # 按排名累加命中和误报数量，得到精确率与召回率曲线。
+    true_positives = np.cumsum(true_positives).astype(float)
+    false_positives = np.cumsum(false_positives).astype(float)
+    recall = true_positives / reference_count
+    precision = true_positives / (true_positives + false_positives)
+    return interpolated_prec_rec(precision, recall)
+
 
 def compute_video_hit_at_k(ground_truth, prediction, top_k=3, avg=False):
-    """Compute accuracy at k prediction between ground truth and
-    predictions data frames. This code is greatly inspired by evaluation
-    performed in Karpathy et al. CVPR14.
-    Parameters
-    ----------
-    ground_truth : df
-        Data frame containing the ground truth instances.
-        Required fields: ['video-id', 'label']
-    prediction : df
-        Data frame containing the prediction instances.
-        Required fields: ['video-id, 'label', 'score']
-    Outputs
-    -------
-    acc : float
-        Top k accuracy score.
-    """
+    """计算各视频前 K 个预测的命中率，沿用 Karpathy 等人（CVPR 2014）的评测思路。
+    默认命中任一标注类别即记为 1。启用 avg 时，按命中标注类别的比例计分。"""
     video_ids = np.unique(ground_truth['video-id'].values)
-    avg_hits_per_vid = np.zeros(video_ids.size)
-    for i, vid in enumerate(video_ids):
-        pred_idx = prediction['video-id'] == vid
-        if not pred_idx.any():
+    hit_rates = np.zeros(video_ids.size)
+    for video_index, video_id in enumerate(video_ids):
+        prediction_mask = prediction['video-id'] == video_id
+        if not prediction_mask.any():
             continue
-        this_pred = prediction.loc[pred_idx].reset_index(drop=True)
-        # Get top K predictions sorted by decreasing score.
-        sort_idx = this_pred['score'].values.argsort()[::-1][:top_k]
-        this_pred = this_pred.loc[sort_idx].reset_index(drop=True)
-        # Get labels and compare against ground truth.
-        pred_label = this_pred['label'].tolist()
-        gt_idx = ground_truth['video-id'] == vid
-        gt_label = ground_truth.loc[gt_idx]['label'].tolist()
-        avg_hits_per_vid[i] = np.mean([1 if this_label in pred_label else 0
-                                       for this_label in gt_label])
+        video_predictions = prediction.loc[prediction_mask].reset_index(drop=True)
+        # 仅保留当前视频得分最高的前 K 个预测。
+        score_order = video_predictions['score'].values.argsort()[::-1][:top_k]
+        video_predictions = video_predictions.loc[score_order].reset_index(drop=True)
+        predicted_labels = video_predictions['label'].tolist()
+        reference_mask = ground_truth['video-id'] == video_id
+        reference_labels = ground_truth.loc[reference_mask]['label'].tolist()
+        hit_rates[video_index] = np.mean([1 if label in predicted_labels else 0
+                                       for label in reference_labels])
         if not avg:
-            avg_hits_per_vid[i] = np.ceil(avg_hits_per_vid[i])
-    return float(avg_hits_per_vid.mean())
+            hit_rates[video_index] = np.ceil(hit_rates[video_index])
+    return float(hit_rates.mean())

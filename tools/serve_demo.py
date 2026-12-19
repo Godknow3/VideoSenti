@@ -1,4 +1,4 @@
-"""Local real-time PyTorch inference server for the VideoSenti interactive demo."""
+"""为 VideoSenti 交互演示提供本地 PyTorch 实时推理服务。"""
 import argparse
 import base64
 import hashlib
@@ -50,15 +50,15 @@ CURATED_META = {
 
 
 def sha256_file(path):
-    h = hashlib.sha256()
-    with Path(path).open("rb") as f:
-        for chunk in iter(lambda: f.read(8 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    hasher = hashlib.sha256()
+    with Path(path).open("rb") as weights_file:
+        for chunk in iter(lambda: weights_file.read(8 << 20), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def align_modalities(rgb, logmfcc, img):
-    """Align raw 3-modal numpy arrays identically to core/senti_features.py."""
+    """按 core/senti_features.py 的规则对齐视频、音频和人脸特征。"""
     rgb = np.asarray(rgb, dtype=np.float32)
     logmfcc = np.asarray(logmfcc, dtype=np.float32)
     img = np.asarray(img, dtype=np.float32)
@@ -83,75 +83,86 @@ def align_modalities(rgb, logmfcc, img):
 
 def decode_proposals(vid_score, cas_sigmoid_fuse, fps, num_segments, scale=24,
                      class_th=0.5, nms_thresh=0.5, duration_penalty=False):
-    """Exact proposal decoding matching core/test_all.py, with optional duration reranking."""
+    """按 core/test_all.py 的规则解码候选片段，可选用时长惩罚重新排序。"""
     agnostic_score = 1.0 - cas_sigmoid_fuse[:, :, -1].unsqueeze(2)
     cas_fg = cas_sigmoid_fuse[:, :, :-1]
-    score_np = vid_score[0].detach().cpu().numpy()
+    class_scores = vid_score[0].detach().cpu().numpy()
 
-    pred = np.where(score_np >= class_th)[0]
-    if len(pred) == 0:
-        pred = np.array([int(np.argmax(score_np))])
+    class_ids = np.where(class_scores >= class_th)[0]
+    if len(class_ids) == 0:
+        class_ids = np.array([int(np.argmax(class_scores))])
 
-    cas_pred = cas_fg[0].detach().cpu().numpy()[:, pred].reshape(num_segments, -1, 1)
+    cas_pred = cas_fg[0].detach().cpu().numpy()[:, class_ids].reshape(num_segments, -1, 1)
     cas_pred_up = utils.upgrade_resolution(cas_pred, scale)
 
-    agnostic_exp = agnostic_score.expand((-1, -1, 2))[0].detach().cpu().numpy()[:, pred].reshape(num_segments, -1, 1)
+    agnostic_exp = (
+        agnostic_score.expand((-1, -1, 2))[0].detach().cpu().numpy()[:, class_ids]
+        .reshape(num_segments, -1, 1)
+    )
     agnostic_up = utils.upgrade_resolution(agnostic_exp, scale)
 
-    proposal_dict = {}
-    for th in ACT_THRESH_CAS:
-        cas_temp = cas_pred_up.copy()
-        cas_temp[np.where(cas_temp[:, :, 0] < th)] = 0
-        seg_list = [np.where(cas_temp[:, c, 0] > 0) for c in range(len(pred))]
-        proposals = utils.get_proposal_oic(seg_list, cas_temp, score_np, pred, scale, num_segments, fps, num_segments)
+    proposals_by_class = {}
+    # 按类别响应阈值分别生成候选片段。
+    for threshold in ACT_THRESH_CAS:
+        class_response = cas_pred_up.copy()
+        class_response[np.where(class_response[:, :, 0] < threshold)] = 0
+        active_indices = [np.where(class_response[:, c, 0] > 0) for c in range(len(class_ids))]
+        proposals = utils.get_proposal_oic(
+            active_indices, class_response, class_scores, class_ids,
+            scale, num_segments, fps, num_segments
+        )
         for group in proposals:
-            cid = group[0][0]
-            proposal_dict.setdefault(cid, []).extend(group)
+            class_id = group[0][0]
+            proposals_by_class.setdefault(class_id, []).extend(group)
 
-    for th in ACT_THRESH_AGNOSTIC:
-        cas_temp = cas_pred_up.copy()
-        agn_temp = agnostic_up.copy()
-        agn_temp[np.where(agn_temp[:, :, 0] < th)] = 0
-        seg_list = [np.where(agn_temp[:, c, 0] > 0) for c in range(len(pred))]
-        proposals = utils.get_proposal_oic(seg_list, cas_temp, score_np, pred, scale, num_segments, fps, num_segments)
+    # 再按前景响应划分片段，仍用各类别响应计算分数。
+    for threshold in ACT_THRESH_AGNOSTIC:
+        class_response = cas_pred_up.copy()
+        active_foreground = agnostic_up.copy()
+        active_foreground[np.where(active_foreground[:, :, 0] < threshold)] = 0
+        active_indices = [np.where(active_foreground[:, c, 0] > 0) for c in range(len(class_ids))]
+        proposals = utils.get_proposal_oic(
+            active_indices, class_response, class_scores, class_ids,
+            scale, num_segments, fps, num_segments
+        )
         for group in proposals:
-            cid = group[0][0]
-            proposal_dict.setdefault(cid, []).extend(group)
+            class_id = group[0][0]
+            proposals_by_class.setdefault(class_id, []).extend(group)
 
     final_proposals = []
-    for cid, cprops in proposal_dict.items():
-        final_proposals.extend(utils.nms(cprops, thresh=nms_thresh))
+    for class_id, class_proposals in proposals_by_class.items():
+        final_proposals.extend(utils.nms(class_proposals, thresh=nms_thresh))
 
     parsed = utils.result2json(final_proposals)
     if duration_penalty:
         for item in parsed:
-            dur = max(0.0, float(item["segment"][1]) - float(item["segment"][0]))
-            item["score"] = float(item["score"]) - 0.1 * math.log(max(1.0, dur / 15.0))
+            duration_s = max(0.0, float(item["segment"][1]) - float(item["segment"][0]))
+            item["score"] = float(item["score"]) - 0.1 * math.log(max(1.0, duration_s / 15.0))
     else:
         for item in parsed:
             item["score"] = float(item["score"])
 
     parsed.sort(key=lambda x: -x["score"])
-    return parsed, score_np, pred
+    return parsed, class_scores, class_ids
 
 
 def compute_diag_tiou(gt_anns, top_preds):
     if not gt_anns:
         return None
-    vals = []
+    best_overlaps = []
     for ann in gt_anns:
-        a, b = map(float, ann["segment"])
-        best = 0.0
+        gt_start, gt_end = map(float, ann["segment"])
+        best_tiou = 0.0
         for det in top_preds:
             if det["label"] != ann["label"]:
                 continue
-            c, d = map(float, det["segment"])
-            inter = max(0.0, min(b, d) - max(a, c))
-            union = (b - a) + (d - c) - inter
+            pred_start, pred_end = map(float, det["segment"])
+            intersection = max(0.0, min(gt_end, pred_end) - max(gt_start, pred_start))
+            union = (gt_end - gt_start) + (pred_end - pred_start) - intersection
             if union > 0:
-                best = max(best, inter / union)
-        vals.append(best)
-    return float(np.mean(vals)) if vals else 0.0
+                best_tiou = max(best_tiou, intersection / union)
+        best_overlaps.append(best_tiou)
+    return float(np.mean(best_overlaps)) if best_overlaps else 0.0
 
 
 class InferenceEngine:
@@ -237,50 +248,50 @@ class InferenceEngine:
         if not math.isfinite(fps) or fps <= 0:
             raise ValueError(f"Invalid fps: {fps}")
 
-        rgb_a, aud_a, img_a, num_segments = align_modalities(rgb, logmfcc, img)
+        aligned_rgb, aligned_audio, aligned_faces, num_segments = align_modalities(rgb, logmfcc, img)
 
         with self.lock:
             self.net.cls_module.audio_context = audio_context
             if self.device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(self.device)
                 torch.cuda.synchronize(self.device)
-            t0 = time.perf_counter()
+            forward_start = time.perf_counter()
             with torch.no_grad():
                 tensors = [
-                    torch.from_numpy(rgb_a).unsqueeze(0).to(self.device),
-                    torch.from_numpy(aud_a).unsqueeze(0).to(self.device),
-                    torch.from_numpy(img_a).unsqueeze(0).to(self.device),
+                    torch.from_numpy(aligned_rgb).unsqueeze(0).to(self.device),
+                    torch.from_numpy(aligned_audio).unsqueeze(0).to(self.device),
+                    torch.from_numpy(aligned_faces).unsqueeze(0).to(self.device),
                 ]
                 vid_score, cas_sigmoid_fuse, _, _ = self.net(tensors)
                 if self.device.type == "cuda":
                     torch.cuda.synchronize(self.device)
-            forward_ms = (time.perf_counter() - t0) * 1000.0
+            forward_ms = (time.perf_counter() - forward_start) * 1000.0
             peak_mb = (
                 torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
                 if self.device.type == "cuda"
                 else 0.0
             )
 
-            t1 = time.perf_counter()
+            decode_start = time.perf_counter()
             parsed, score_np, pred_ids = decode_proposals(
                 vid_score, cas_sigmoid_fuse, fps, num_segments,
                 scale=scale, class_th=class_th, nms_thresh=nms_thresh,
                 duration_penalty=bool(duration_penalty),
             )
-            decode_ms = (time.perf_counter() - t1) * 1000.0
+            decode_ms = (time.perf_counter() - decode_start) * 1000.0
 
-            cas_np = cas_sigmoid_fuse[0].detach().cpu().numpy()  # [T, 3]: n, p, bg
+            cas_np = cas_sigmoid_fuse[0].detach().cpu().numpy()  # 形状为 [T, 3]，依次为负向、正向和背景响应。
 
         step_s = 16.0 / fps
         duration_s = num_segments * step_s
-        # Downsample frame-level curves to <= 360 points for smooth Canvas plotting
+        # 曲线最多采样 360 个点，减少网页绘制开销。
         stride = max(1, math.ceil(num_segments / 360))
-        idx = np.arange(0, num_segments, stride)
+        sample_indices = np.arange(0, num_segments, stride)
         curve = {
-            "times": [round(float(i * step_s), 3) for i in idx],
-            "neg": [round(float(cas_np[i, 0]), 4) for i in idx],
-            "pos": [round(float(cas_np[i, 1]), 4) for i in idx],
-            "fg": [round(float(1.0 - cas_np[i, 2]), 4) for i in idx],
+            "times": [round(float(i * step_s), 3) for i in sample_indices],
+            "neg": [round(float(cas_np[i, 0]), 4) for i in sample_indices],
+            "pos": [round(float(cas_np[i, 1]), 4) for i in sample_indices],
+            "fg": [round(float(1.0 - cas_np[i, 2]), 4) for i in sample_indices],
         }
 
         top_preds = parsed[:top_k]
@@ -288,8 +299,8 @@ class InferenceEngine:
         gt_clean = []
         if gt_anns:
             for ann in gt_anns:
-                lo, hi = map(float, ann["segment"])
-                gt_entry = {"label": ann["label"], "segment": [lo, hi]}
+                start_s, end_s = map(float, ann["segment"])
+                gt_entry = {"label": ann["label"], "segment": [start_s, end_s]}
                 gt_clean.append(gt_entry)
                 items.append(gt_entry)
         for rank, det in enumerate(top_preds, 1):
@@ -328,17 +339,17 @@ class InferenceEngine:
 
     def infer_video(self, video_name, **kwargs):
         base = self.data_dir / "features" / "test"
-        rgb_p = base / "rgb" / f"{video_name}.npy"
-        aud_p = base / "logmfcc" / f"{video_name}.npy"
-        img_p = base / "img" / f"{video_name}.npy"
-        if not (rgb_p.is_file() and aud_p.is_file() and img_p.is_file()):
+        rgb_path = base / "rgb" / f"{video_name}.npy"
+        audio_path = base / "logmfcc" / f"{video_name}.npy"
+        face_path = base / "img" / f"{video_name}.npy"
+        if not (rgb_path.is_file() and audio_path.is_file() and face_path.is_file()):
             raise FileNotFoundError(f"Features for {video_name} not found under {base}")
         fps = float(self.fps_dict.get(video_name, 25.0))
         gt_anns = self.gt_db.get(video_name, {}).get("annotations", [])
-        rgb = np.load(rgb_p)
-        aud = np.load(aud_p)
-        img = np.load(img_p)
-        return self.infer_arrays(rgb, aud, img, fps, video_name=video_name, gt_anns=gt_anns, **kwargs)
+        rgb = np.load(rgb_path)
+        audio = np.load(audio_path)
+        faces = np.load(face_path)
+        return self.infer_arrays(rgb, audio, faces, fps, video_name=video_name, gt_anns=gt_anns, **kwargs)
 
 
 def make_handler(engine, html_path, demo_videos_dir):

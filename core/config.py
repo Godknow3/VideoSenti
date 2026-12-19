@@ -17,6 +17,7 @@ class Config(object):
         self.bspg_smoothing = bool(args.bspg_smoothing)
         self.early_stop_start = args.early_stop_start
         self.r_act = args.r_act
+        # 候选区间分别按类别响应和前景分数扫描阈值。
         self.class_thresh = args.class_th
         self.act_thresh_cas = np.arange(0, 0.25, 0.025)
         self.act_thresh_agnostic = np.arange(0.4, 0.75, 0.025)
@@ -28,12 +29,11 @@ class Config(object):
         self.model_file = args.model_file
         self.seed = args.seed
         self.feature_fps = 25
-        
+
     def __str__(self):
-        attrs = vars(self)
-        attr_lst = sorted(attrs.keys())
-        return '\n'.join("- %s: %s" % (item, attrs[item]) for item in attr_lst)
+        settings = vars(self)
+        setting_names = sorted(settings.keys())
+        return '\n'.join("- %s: %s" % (name, settings[name]) for name in setting_names)
 
 
-class_dict = {0: 'n',
-                1: 'p'}
+class_dict = {0: 'n', 1: 'p'}

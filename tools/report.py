@@ -16,21 +16,21 @@ def lines(path):
 
 
 def examples(gt,pred):
-    # A descriptive diagnostic only: for each annotated interval, find
-    # the best same-label overlap among the 10 highest ranked detections.
+    # 把得分前十的预测与每条标注按类别匹配，
+    # 选取时间交并比最大的预测，供逐例分析。
     pairs=[]
     for vid,items in pred.items():
         top=sorted(items,key=lambda x:-x["score"])[:10]
         matches=[]
         for ann in gt[vid]["annotations"]:
-            a,b=map(float,ann["segment"])
+            gt_start,gt_end=map(float,ann["segment"])
             candidates=[]
             for det in top:
                 if det["label"]!=ann["label"]:
                     continue
-                c,d=map(float,det["segment"])
-                inter=max(0,min(b,d)-max(a,c))
-                candidates.append((inter/(b-a+d-c-inter),det))
+                pred_start,pred_end=map(float,det["segment"])
+                intersection=max(0,min(gt_end,pred_end)-max(gt_start,pred_start))
+                candidates.append((intersection/(gt_end-gt_start+pred_end-pred_start-intersection),det))
             score,det=max(candidates,key=lambda x:x[0],default=(0,None))
             matches.append(dict(annotation=ann,detection=det,tiou=score))
         if matches:

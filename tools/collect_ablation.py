@@ -1,4 +1,4 @@
-"""Collect the four training configurations and verify the independent evaluation."""
+"""汇总四种训练配置的结果，并核对独立评测记录。"""
 import csv
 import json
 from pathlib import Path

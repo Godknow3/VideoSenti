@@ -1,4 +1,4 @@
-"""Read a split ZIP without allocating a second joined archive."""
+"""按顺序读取 ZIP 分卷，省去合并存档占用的额外空间。"""
 import io
 import os
 from pathlib import Path, PurePosixPath
@@ -31,18 +31,18 @@ class Parts(io.RawIOBase):
 
     def readinto(self, b):
         offset = self.pos
-        for f, size in zip(self.files, self.sizes):
+        for part, size in zip(self.files, self.sizes):
             if offset < size:
-                f.seek(offset)
-                n = f.readinto(b)
-                self.pos += n
-                return n
+                part.seek(offset)
+                bytes_read = part.readinto(b)
+                self.pos += bytes_read
+                return bytes_read
             offset -= size
         return 0
 
     def close(self):
-        for f in self.files:
-            f.close()
+        for part in self.files:
+            part.close()
         super().close()
 
 
@@ -50,28 +50,28 @@ def _valid_local_header(stream, offset, zinfo, total_size):
     if offset < 0 or offset + 30 > total_size:
         return False
     stream.seek(offset)
-    hdr = stream.read(30)
-    if len(hdr) != 30 or hdr[:4] != b"PK\x03\x04":
+    header = stream.read(30)
+    if len(header) != 30 or header[:4] != b"PK\x03\x04":
         return False
-    flags = struct.unpack("<H", hdr[6:8])[0]
-    fname_len = struct.unpack("<H", hdr[26:28])[0]
-    fname = stream.read(fname_len)
+    flags = struct.unpack("<H", header[6:8])[0]
+    name_size = struct.unpack("<H", header[26:28])[0]
+    raw_name = stream.read(name_size)
     encoding = "utf-8" if (flags & 0x800) else "cp437"
-    return fname.decode(encoding, errors="replace") == zinfo.orig_filename
+    return raw_name.decode(encoding, errors="replace") == zinfo.orig_filename
 
 
 def _repair_wrapped_offsets(z, stream, total_size):
-    """Recover true local-header offsets by walking local headers sequentially.
+    """从第一个本地文件头开始，逐项恢复真实的 64 位偏移量。
 
-    macOS archivers write >4 GiB archives without ZIP64 records, so central-directory
-    offsets wrap at 2**32 and zipfile adds a single global correction. Walking the
-    local headers from byte 0 with the central-directory compressed sizes rebuilds the
-    real 64-bit offsets, including entries followed by data descriptors (flag bit 3).
+    部分 macOS 工具创建的压缩包超过 4 GiB 却缺少 ZIP64 记录，
+    中央目录中的偏移量会在 2**32 处回绕，zipfile 的统一修正无法覆盖所有条目。
+    这里根据中央目录记录的压缩大小定位下一个文件头。
+    若标志位 3 置位，还要跳过文件数据后的描述符。
     """
     if not z.filelist or total_size <= (1 << 32):
         return
-    # A matching ZIP64 archive already contains absolute 64-bit offsets.
-    # Let zipfile validate headers, overlap and CRC instead of walking 27 GB.
+    # 首个文件头匹配时，直接使用 ZIP64 的绝对偏移量。
+    # 由 zipfile 校验文件头、数据重叠和 CRC，省去全量扫描。
     first = min(z.filelist, key=lambda item: item.header_offset)
     if first.header_offset == 0 and _valid_local_header(stream, 0, first, total_size):
         print("Using native ZIP64 offsets", flush=True)
@@ -81,15 +81,15 @@ def _repair_wrapped_offsets(z, stream, total_size):
         by_name.setdefault(zinfo.orig_filename, []).append(zinfo)
     limit = getattr(z, "start_dir", total_size)
     pos, found = 0, 0
-    sigs = (b"PK\x03\x04", b"PK\x01\x02", b"PK\x06\x06", b"PK\x05\x06")
+    signatures = (b"PK\x03\x04", b"PK\x01\x02", b"PK\x06\x06", b"PK\x05\x06")
     while pos + 30 <= limit:
         stream.seek(pos)
-        hdr = stream.read(30)
-        if len(hdr) != 30 or hdr[:4] != b"PK\x03\x04":
+        header = stream.read(30)
+        if len(header) != 30 or header[:4] != b"PK\x03\x04":
             break
-        flags = struct.unpack("<H", hdr[6:8])[0]
-        fname_len, extra_len = struct.unpack("<HH", hdr[26:30])
-        raw_name = stream.read(fname_len)
+        flags = struct.unpack("<H", header[6:8])[0]
+        name_size, extra_size = struct.unpack("<HH", header[26:30])
+        raw_name = stream.read(name_size)
         name = raw_name.decode("utf-8" if flags & 0x800 else "cp437", errors="replace")
         queue = by_name.get(name)
         if not queue:
@@ -99,12 +99,12 @@ def _repair_wrapped_offsets(z, stream, total_size):
         if hasattr(zinfo, "_end_offset"):
             zinfo._end_offset = None
         found += 1
-        pos += 30 + fname_len + extra_len + zinfo.compress_size
+        pos += 30 + name_size + extra_size + zinfo.compress_size
         if flags & 0x08:
             stream.seek(pos)
             probe = stream.read(32)
             for skip in ((16, 24, 12, 20) if probe[:4] == b"PK\x07\x08" else (12, 20)):
-                if probe[skip:skip + 4] in sigs or pos + skip >= limit:
+                if probe[skip:skip + 4] in signatures or pos + skip >= limit:
                     pos += skip
                     break
             else:
@@ -123,61 +123,63 @@ def extract(paths, root):
         _repair_wrapped_offsets(z, stream, total_size)
         entries = sorted(z.infolist(), key=lambda e: e.header_offset)
         roots = sorted({
-            e.filename[:e.filename.index('features/')]
-            for e in entries
-            if 'features/' in e.filename and '__MACOSX' not in e.filename
+            entry.filename[:entry.filename.index('features/')]
+            for entry in entries
+            if 'features/' in entry.filename and '__MACOSX' not in entry.filename
         } | {
-            e.filename[:-len('split_train.txt')]
-            for e in entries
-            if PurePosixPath(e.filename).name == 'split_train.txt' and '__MACOSX' not in e.filename
+            entry.filename[:-len('split_train.txt')]
+            for entry in entries
+            if PurePosixPath(entry.filename).name == 'split_train.txt' and '__MACOSX' not in entry.filename
         })
         if len(roots) != 1:
             raise ValueError(f"Expected one VideoSenti layout, got {roots}. Example: {z.namelist()[:10]}")
         selected = []
-        for e in entries:
-            if e.is_dir() or not e.filename.startswith(roots[0]):
+        for entry in entries:
+            if entry.is_dir() or not entry.filename.startswith(roots[0]):
                 continue
-            rel = PurePosixPath(e.filename[len(roots[0]):].replace('\\', '/'))
-            if rel.is_absolute() or '..' in rel.parts:
-                raise ValueError(rel)
-            is_meta = str(rel) in {'fps_dict.json','gt.json','point_label.csv','split_train.txt','split_test.txt'}
+            relative_path = PurePosixPath(entry.filename[len(roots[0]):].replace('\\', '/'))
+            if relative_path.is_absolute() or '..' in relative_path.parts:
+                raise ValueError(relative_path)
+            is_meta = str(relative_path) in {
+                'fps_dict.json', 'gt.json', 'point_label.csv', 'split_train.txt', 'split_test.txt'
+            }
             is_feat = (
-                len(rel.parts) == 4
-                and rel.parts[0] == 'features'
-                and rel.parts[1] in {'train', 'test'}
-                and rel.parts[2] in {'rgb', 'logmfcc', 'img'}
-                and rel.suffix == '.npy'
-                and not rel.name.startswith('._')
+                len(relative_path.parts) == 4
+                and relative_path.parts[0] == 'features'
+                and relative_path.parts[1] in {'train', 'test'}
+                and relative_path.parts[2] in {'rgb', 'logmfcc', 'img'}
+                and relative_path.suffix == '.npy'
+                and not relative_path.name.startswith('._')
             )
             if not (is_meta or is_feat):
                 continue
-            dest = (root / rel).resolve()
+            dest = (root / relative_path).resolve()
             if root not in dest.parents:
                 raise ValueError(dest)
-            selected.append((e, dest))
+            selected.append((entry, dest))
         if not selected:
             raise ValueError("No RGB, logmfcc or face files selected")
-        need = sum(e.file_size for e,p in selected if not p.exists())
-        print('Extracting', len(selected), 'files, additional GB', need/1e9, flush=True)
-        if need > shutil.disk_usage(root).free:
+        required_bytes = sum(entry.file_size for entry,dest_path in selected if not dest_path.exists())
+        print('Extracting', len(selected), 'files, additional GB', required_bytes/1e9, flush=True)
+        if required_bytes > shutil.disk_usage(root).free:
             raise OSError('Insufficient runtime space')
-        for i,(e,p) in enumerate(selected):
-            if p.exists():
+        for i,(entry,dest_path) in enumerate(selected):
+            if dest_path.exists():
                 import zlib
-                with p.open('rb') as f:
+                with dest_path.open('rb') as f:
                     crc = 0
                     for buf in iter(lambda:f.read(1<<20), b''):
                         crc = zlib.crc32(buf, crc)
-                if crc != e.CRC or p.stat().st_size != e.file_size:
-                    raise ValueError(f"Conflicting existing file {p}")
+                if crc != entry.CRC or dest_path.stat().st_size != entry.file_size:
+                    raise ValueError(f"Conflicting existing file {dest_path}")
                 continue
-            p.parent.mkdir(parents=True, exist_ok=True)
-            if total_size > (1 << 32) and not _valid_local_header(stream, e.header_offset, e, total_size):
-                raise zipfile.BadZipFile(f"Invalid local header offset {e.header_offset} for {e.filename}")
-            tmp = p.with_suffix(p.suffix+'.extracting')
-            with z.open(e) as src, tmp.open('wb') as dst:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            if total_size > (1 << 32) and not _valid_local_header(stream, entry.header_offset, entry, total_size):
+                raise zipfile.BadZipFile(f"Invalid local header offset {entry.header_offset} for {entry.filename}")
+            partial_path = dest_path.with_suffix(dest_path.suffix+'.extracting')
+            with z.open(entry) as src, partial_path.open('wb') as dst:
                 shutil.copyfileobj(src, dst, 1 << 20)
-            os.replace(tmp, p)
+            os.replace(partial_path, dest_path)
             if i % 200 == 0:
-                print(i, p.name, flush=True)
+                print(i, dest_path.name, flush=True)
     return root

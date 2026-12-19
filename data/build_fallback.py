@@ -3,6 +3,7 @@ import json
 import sys
 sys.path.insert(0,'tools')
 from build_notebooks import notebook, bundle
+# 复用已有笔记本的网盘挂载步骤，再嵌入当前版本的代码包。
 mount=''.join(json.loads(Path('01_Drive.ipynb').read_text(encoding='utf8'))['cells'][1]['source'])
 init=mount+'\n'+bundle()
 notebook('data/07_Ablation_T4.ipynb',[

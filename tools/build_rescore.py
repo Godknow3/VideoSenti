@@ -1,4 +1,4 @@
-"""Generate only the standalone CPU validation notebook."""
+"""生成可独立运行的 CPU 验证集评分笔记本。"""
 import json
 from build_notebooks import ROOT, bundle, notebook
 

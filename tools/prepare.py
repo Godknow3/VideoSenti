@@ -1,4 +1,4 @@
-"""Check archive structure on the Colab CPU instance, sync official TSL-300 metadata, and extract features."""
+"""在 Colab CPU 实例上检查分卷结构，同步 TSL-300 元数据并解压特征。"""
 from collections import Counter
 import hashlib
 import io

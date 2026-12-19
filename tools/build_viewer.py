@@ -1,4 +1,4 @@
-"""Package the archived B_test predictions for offline playback."""
+"""打包已保存的 B_test 预测结果，供离线回放。"""
 from pathlib import Path
 import json
 import re

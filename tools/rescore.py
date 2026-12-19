@@ -1,4 +1,4 @@
-"""Frozen, validation-only comparison of three alternative proposal scores."""
+"""固定模型权重，仅在验证集上比较三种候选片段评分方法与基线。"""
 import argparse
 import csv
 import json
@@ -25,20 +25,20 @@ MODES = ("baseline", "duration", "raw", "boundary")
 
 
 def duration(rows, threshold=15.):
-    # Apply after NMS so saved predictions can be replayed exactly.
+    # 在非极大值抑制后调整分数，便于用已保存的预测复现排序。
     return [dict(x, score=x["score"] - 0.1 * math.log(max(1., (x["segment"][1]-x["segment"][0])/threshold)))
             for x in rows]
 
 
 def contrast(y, start, end, width):
-    """Signed rise/fall across [start,end) in the unmasked class signal."""
-    w = min(width, end - start)
-    edges = []
+    """在原始类别响应上计算区间 [start, end) 两端的内外均值差，保留正负号。"""
+    window = min(width, end - start)
+    contrasts = []
     if start > 0:
-        edges.append(y[start:start+w].mean() - y[max(start-w, 0):start].mean())
+        contrasts.append(y[start:start+window].mean() - y[max(start-window, 0):start].mean())
     if end < len(y):
-        edges.append(y[end-w:end].mean() - y[end:end+w].mean())
-    return float(np.mean(edges)) if edges else 0.
+        contrasts.append(y[end-window:end].mean() - y[end:end+window].mean())
+    return float(np.mean(contrasts)) if contrasts else 0.
 
 
 def proposal_buckets(c, score, signal, fps, n):
@@ -47,7 +47,7 @@ def proposal_buckets(c, score, signal, fps, n):
         pred = np.array([score.argmax()])
     cas = utils.upgrade_resolution(signal[:, pred, None], c.scale)
     fg = utils.upgrade_resolution((1-signal[:, -1])[:, None, None], c.scale)
-    dt = 16 * n / (fps * len(signal) * c.scale)
+    seconds_per_step = 16 * n / (fps * len(signal) * c.scale)
     buckets = {key: defaultdict(list) for key in ("baseline", "raw", "boundary")}
     for by_class, levels in [(True, c.act_thresh_cas), (False, c.act_thresh_agnostic)]:
         for level in levels:
@@ -58,14 +58,19 @@ def proposal_buckets(c, score, signal, fps, n):
             args = (score, pred, c.scale, n, fps, len(signal))
             baseline = utils.get_proposal_oic(index, masked, *args)
             raw = utils.get_proposal_oic(index, cas, *args) if by_class else baseline
-            for old, new in zip(baseline, raw):
-                cls = old[0][0]
-                buckets["baseline"][cls].extend(old)
-                buckets["raw"][cls].extend(new)
-                y = cas[:, list(pred).index(cls), 0]
-                for _, value, lo, hi in old:
-                    delta = contrast(y, round(lo/dt), round(hi/dt), c.scale)
-                    buckets["boundary"][cls].append([cls, value + 0.5*delta, lo, hi])
+            for baseline_group, raw_group in zip(baseline, raw):
+                class_id = baseline_group[0][0]
+                buckets["baseline"][class_id].extend(baseline_group)
+                buckets["raw"][class_id].extend(raw_group)
+                class_response = cas[:, list(pred).index(class_id), 0]
+                for _, value, start_s, end_s in baseline_group:
+                    delta = contrast(
+                        class_response, round(start_s / seconds_per_step),
+                        round(end_s / seconds_per_step), c.scale
+                    )
+                    buckets["boundary"][class_id].append(
+                        [class_id, value + 0.5 * delta, start_s, end_s]
+                    )
     return buckets
 
 

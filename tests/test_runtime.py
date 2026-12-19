@@ -27,13 +27,13 @@ class RuntimeTests(unittest.TestCase):
         background = torch.ones(1, 40)
         scores = torch.full_like(seeds, .2)
         scores[0, 16, -1] = .96
-        merged, bkg = utils.merge_bspg_foreground(seeds, background, point, scores)
+        merged, background_mask = utils.merge_bspg_foreground(seeds, background, point, scores)
         torch.testing.assert_close(merged[0, 35], seeds[0, 35])
         torch.testing.assert_close(merged[0, 15], seeds[0, 15])
         torch.testing.assert_close(merged[0, 16], seeds[0, 16])
         self.assertAlmostEqual(merged[0, 8, 0].item(), .6, places=6)
-        self.assertEqual(bkg[0, 8].item(), 0)
-        self.assertEqual(bkg[0, 16].item(), 1)
+        self.assertEqual(background_mask[0, 8].item(), 0)
+        self.assertEqual(background_mask[0, 16].item(), 1)
         self.assertEqual(merged[0, 0].sum().item(), 0)
 
     def test_bspg_switch_changes_actual_focal_gradient(self):
@@ -41,7 +41,7 @@ class RuntimeTests(unittest.TestCase):
         point = torch.zeros(1, 40, 2)
         point[0, 20] = torch.tensor([.9, .1])
         scores = torch.full((1, 40, 3), .2)
-        scores[..., -1] = .8  # Stops legacy foreground expansion.
+        scores[..., -1] = .8  # 提高背景分数，阻止原有逻辑向两侧扩展前景。
         gradients = []
         for enabled in (False, True):
             prediction = scores.clone().requires_grad_()

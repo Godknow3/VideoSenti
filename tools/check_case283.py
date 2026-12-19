@@ -1,8 +1,7 @@
-"""Check boundaries on video 283 with fixed weights and one input changed at a time.
+"""固定模型权重，每次只替换一种输入，检查视频 283 的预测边界。
 
-Run from the project root with the local PyTorch environment:
-    python -B tools/check_case283.py
-Uses the demo features and the saved local extraction in local_runs/check283.
+在项目根目录用本地 PyTorch 环境运行 python -B tools/check_case283.py。
+脚本读取演示特征和 local_runs/check283 中保存的本地提取结果。
 """
 import json
 from pathlib import Path
@@ -18,9 +17,12 @@ EVIDENCE = ROOT / "evidence"
 
 
 def tiou(interval, candidate):
-    a, b = map(float, interval)
-    c, d = candidate
-    return max(0, min(b, d) - max(a, c)) / (max(b, d) - min(a, c))
+    gt_start, gt_end = map(float, interval)
+    pred_start, pred_end = candidate
+    return (
+        max(0, min(gt_end, pred_end) - max(gt_start, pred_start))
+        / (max(gt_end, pred_end) - min(gt_start, pred_start))
+    )
 
 
 @torch.no_grad()

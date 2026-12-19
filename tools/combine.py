@@ -1,4 +1,4 @@
-"""Replay cached validation responses, without importing weights or fitting scores."""
+"""用验证集缓存的响应重算组合分数，无需加载权重或拟合参数。"""
 import csv
 import hashlib
 import sys

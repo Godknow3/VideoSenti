@@ -1,4 +1,4 @@
-"""Build standalone notebooks from the local, reviewed source files."""
+"""将本地源码打包进可独立运行的笔记本。"""
 import base64
 import hashlib
 import io

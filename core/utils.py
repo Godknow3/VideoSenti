@@ -8,123 +8,133 @@ import random
 import config
 
 
-def upgrade_resolution(arr, scale): # 提高分辨率
-    # 沿第 0 维（时间）插值：[T,C_selected,1] -> [T*scale,C_selected,1]。
-    # 将相邻响应线性连接，在更密网格上搜索阈值边界，不增加真实观测。
-    # scale_x 的末尾会超过原始最后一点 T-1，因此最后一小段实际采用
-    # extrapolate 外推；输出不做 [0,1] 裁剪，不能保证始终落在该范围内。
+def upgrade_resolution(arr, scale):
+    # 沿时间轴线性插值，将 [T, C, 1] 的响应细化到 [T × scale, C, 1]。
+    # 超过末个采样位置的尾段按末两点的斜率外推，结果可能超出 [0, 1]。
     if len(arr) == 1:
         return np.repeat(arr, scale, axis=0)
-    x = np.arange(0, arr.shape[0]) # 0 ~ T
-    f = interp1d(x, arr, kind='linear', axis=0, fill_value='extrapolate')
-    scale_x = np.arange(0, arr.shape[0], 1 / scale)
-    up_scale = f(scale_x)
-    return up_scale
+    time_grid = np.arange(0, arr.shape[0])
+    interpolate = interp1d(time_grid, arr, kind='linear', axis=0, fill_value='extrapolate')
+    dense_grid = np.arange(0, arr.shape[0], 1 / scale)
+    dense_scores = interpolate(dense_grid)
+    return dense_scores
+
 
 def norm(data):
-    l2 = torch.norm(data, p = 2, dim = -1, keepdim = True)
-    return torch.div(data, l2)
+    l2_norm = torch.norm(data, p=2, dim=-1, keepdim=True)
+    return torch.div(data, l2_norm)
 
-def get_proposal_oic(tList, wtcam, final_score, c_pred, scale, v_len, sampling_frames, num_segments, _lambda=0.03, gamma=0.3):
-    # 将激活索引转成候选区间，并计算内外对比（OIC）分数。
-    # tList：每个已选类别的 np.where 结果；wtcam：用于评分的时间曲线。
-    # final_score：所有前景类别的视频级分数；c_pred：已选原始类别编号。
-    # scale：时间插值倍率；v_len：加载器记录的 vid_num_seg；
-    # num_segments：实际输入序列长度；sampling_frames：调用方传入的视频 FPS。
-    # 返回按类别分组的列表，每条候选为 [类别编号, 分数, 开始秒, 结束秒]。
-    # 这里只为阈值区域打分，不通过回归进一步移动边界。
 
-    # 每个插值网格单位对应的秒数。常数 16 是当前实现采用的时间尺度，
-    # 需与实际特征提取间隔匹配；不能仅凭这行确认实际特征每 16 帧采一次。
-    # 当 v_len==num_segments 时，系数简化为 16/(scale*FPS)。
-    t_factor = float(16 * v_len) / (scale * num_segments * sampling_frames)
-    # ourfactor
-    # t_factor = float(v_len) / (scale * num_segments * sampling_frames)
-    temp = []
-    for i in range(len(tList)):
-        # i: class_ind  tList: Cx1xTseg
-        c_temp = []
-        temp_list = np.array(tList[i])[0] # Tseg
-        if temp_list.size:
-            grouped_temp_list = grouping(temp_list)
-            for j in range(len(grouped_temp_list)):
+def get_proposal_oic(
+    tList, wtcam, final_score, c_pred, scale, v_len, sampling_frames, num_segments, _lambda=0.03, gamma=0.3
+):
+    # 将各类别的连续激活区间转为候选片段，按内外对比得分（OIC）排序时使用。
+    # tList 存放每类激活位置，wtcam 提供逐步分数，c_pred 把列号映射回原始类别。
+    # 返回按类别分组的候选，每项依次记录类别编号、得分、开始秒数和结束秒数。
+
+    # 每个原始特征步按 16 帧换算，sampling_frames 传入实际帧率。
+    # v_len 是采样前的对齐长度，num_segments 是采样后的长度，scale 为插值倍率。
+    seconds_per_step = float(16 * v_len) / (scale * num_segments * sampling_frames)
+    proposals_by_class = []
+    for class_index in range(len(tList)):
+        class_proposals = []
+        active_indices = np.array(tList[class_index])[0]
+        if active_indices.size:
+            regions = grouping(active_indices)
+            for region_index in range(len(regions)):
                 # 连续激活位置构成一个候选，内部均值衡量该类响应强度。
-                inner_score = np.mean(wtcam[grouped_temp_list[j], i, 0])
+                inner_score = np.mean(wtcam[regions[region_index], class_index, 0])
 
-                # 在两侧各扩展约候选长度的 3%，只取候选外部位置作对照。
-                # 取整和序列边缘裁剪会影响实际邻域长度，可能得到空邻域。
-                len_proposal = len(grouped_temp_list[j])
-                outer_s = max(0, int(grouped_temp_list[j][0] - _lambda * len_proposal))
-                outer_e = min(int(wtcam.shape[0] - 1), int(grouped_temp_list[j][-1] + _lambda * len_proposal))
+                # 默认向两侧各扩展片段长度的 3%，取整和边界截断可能使外部区域为空。
+                region_length = len(regions[region_index])
+                outer_start = max(0, int(regions[region_index][0] - _lambda * region_length))
+                outer_end = min(
+                    int(wtcam.shape[0] - 1), int(regions[region_index][-1] + _lambda * region_length)
+                )
 
-                outer_temp_list = list(range(outer_s, int(grouped_temp_list[j][0]))) + list(range(int(grouped_temp_list[j][-1] + 1), outer_e + 1))
-                
-                if len(outer_temp_list) == 0:
+                outer_indices = list(range(outer_start, int(regions[region_index][0]))) + list(
+                    range(int(regions[region_index][-1] + 1), outer_end + 1)
+                )
+
+                if len(outer_indices) == 0:
                     outer_score = 0
                 else:
-                    outer_score = np.mean(wtcam[outer_temp_list, i, 0])
+                    outer_score = np.mean(wtcam[outer_indices, class_index, 0])
 
-                # 内部高、外部低、视频级类别分数高的候选得分更高。
-                # gamma 默认 0.3；该线性组合不是概率，可超出 [0,1]。
-                # wtcam 由调用方决定：CAS 路径已阈值清零，前景路径未清零。
-                c_score = inner_score - outer_score + gamma * final_score[c_pred[i]]
-                # 边界取连续区域首索引和末索引+1，再换算为秒；
-                # 例如网格 [2,3,4] 对应 [2*t_factor,5*t_factor)。
-                t_start = grouped_temp_list[j][0] * t_factor
-                t_end = (grouped_temp_list[j][-1] + 1) * t_factor
-                c_temp.append([c_pred[i], c_score, t_start, t_end])
-            temp.append(c_temp)
-    return temp
+                # 用内部均值减去外部均值，再加上该类的视频级分数乘以 gamma。
+                proposal_score = inner_score - outer_score + gamma * final_score[c_pred[class_index]]
+                # 结束位置取末个激活索引的下一格，将边界转为左闭右开的秒级区间。
+                start_seconds = regions[region_index][0] * seconds_per_step
+                end_seconds = (regions[region_index][-1] + 1) * seconds_per_step
+                class_proposals.append([c_pred[class_index], proposal_score, start_seconds, end_seconds])
+            proposals_by_class.append(class_proposals)
+    return proposals_by_class
 
 
 def result2json(result):
-    # 将内部候选结构映射为评估器读取的字段；类别 0/1 映射为 n/p。
-    # 此处只整理格式，不重新预测类别、不改变区间或评分。
-    result_file = []    
-    for i in range(len(result)):
-        line = {'label': config.class_dict[result[i][0]], 'score': result[i][1],
-                'segment': [result[i][2], result[i][3]]}
-        result_file.append(line)
-    return result_file
+    # 按评估器格式写入类别、得分和秒级区间，类别 0、1 分别映射为 n、p。
+    entries = []
+    for proposal_index in range(len(result)):
+        entry = {
+            'label': config.class_dict[result[proposal_index][0]],
+            'score': result[proposal_index][1],
+            'segment': [result[proposal_index][2], result[proposal_index][3]],
+        }
+        entries.append(entry)
+    return entries
 
 
 def grouping(arr):
-    # 输入为升序时间索引；相邻差不为 1 的位置意味着激活区域断开。
-    # 示例：[2,3,4,8,9] -> [array([2,3,4]), array([8,9])]。
+    # 相邻索引之差不为 1 时切分，例如 [2, 3, 4, 8, 9] 分成 [2, 3, 4] 和 [8, 9]。
     return np.split(arr, np.where(np.diff(arr) != 1)[0] + 1)
 
 
 def save_best_record(test_info, file_path):
-    fo = open(file_path, "a+")
-    fo.write("Step: {}\n".format(test_info["step"][-1]))
-    fo.write("average_mAP[0.1:0.3]: {:.4f}\n".format(test_info["average_mAP[0.1:0.3]"][-1]))
-    fo.write("\n")
+    record_file = open(file_path, "a+")
+    record_file.write("Step: {}\n".format(test_info["step"][-1]))
+    record_file.write("average_mAP[0.1:0.3]: {:.4f}\n".format(test_info["average_mAP[0.1:0.3]"][-1]))
+    record_file.write("\n")
     if test_info["average_pAP[0.1:0.3]"][-1] is not None:
-        fo.write("average_pAP[0.1:0.3]: {:.4f}\n".format(test_info["average_pAP[0.1:0.3]"][-1]))
+        record_file.write("average_pAP[0.1:0.3]: {:.4f}\n".format(test_info["average_pAP[0.1:0.3]"][-1]))
     if test_info["average_nAP[0.1:0.3]"][-1] is not None:
-        fo.write("average_nAP[0.1:0.3]: {:.4f}\n".format(test_info["average_nAP[0.1:0.3]"][-1]))
-    fo.write("\n")
+        record_file.write("average_nAP[0.1:0.3]: {:.4f}\n".format(test_info["average_nAP[0.1:0.3]"][-1]))
+    record_file.write("\n")
 
-    tIoU_thresh = np.linspace(0.1, 0.3, 5)
-    for i in range(len(tIoU_thresh)):
-        fo.write("mAP@{:.2f}: {:.4f}\n".format(tIoU_thresh[i], test_info["mAP@{:.2f}".format(tIoU_thresh[i])][-1]))
-    fo.write("\n")
-    RcAVG=0
-    for i in range(len(tIoU_thresh)):
-        RcAVG+=test_info["Rc@{:.2f}".format(tIoU_thresh[i])][-1]
-        fo.write("Rc@{:.2f}: {:.4f}\n".format(tIoU_thresh[i], test_info["Rc@{:.2f}".format(tIoU_thresh[i])][-1]))
-    fo.write("\n")
-    F2AVG=0
-    for i in range(len(tIoU_thresh)):
-        F2AVG+=test_info["F2@{:.2f}".format(tIoU_thresh[i])][-1]
-        fo.write("F2@{:.2f}: {:.4f}\n".format(tIoU_thresh[i], test_info["F2@{:.2f}".format(tIoU_thresh[i])][-1]))
-    fo.write("\n")
-    fo.write("Rc@AVG: {:.4f}\n".format(RcAVG/5))
-    fo.write("F2@AVG: {:.4f}\n".format(F2AVG/5))
-    fo.write("\n")
-    fo.write("\n")    
-    
-    fo.close()
+    tiou_thresholds = np.linspace(0.1, 0.3, 5)
+    for threshold_index in range(len(tiou_thresholds)):
+        record_file.write(
+            "mAP@{:.2f}: {:.4f}\n".format(
+                tiou_thresholds[threshold_index],
+                test_info["mAP@{:.2f}".format(tiou_thresholds[threshold_index])][-1],
+            )
+        )
+    record_file.write("\n")
+    recall_sum = 0
+    for threshold_index in range(len(tiou_thresholds)):
+        recall_sum += test_info["Rc@{:.2f}".format(tiou_thresholds[threshold_index])][-1]
+        record_file.write(
+            "Rc@{:.2f}: {:.4f}\n".format(
+                tiou_thresholds[threshold_index],
+                test_info["Rc@{:.2f}".format(tiou_thresholds[threshold_index])][-1],
+            )
+        )
+    record_file.write("\n")
+    f2_sum = 0
+    for threshold_index in range(len(tiou_thresholds)):
+        f2_sum += test_info["F2@{:.2f}".format(tiou_thresholds[threshold_index])][-1]
+        record_file.write(
+            "F2@{:.2f}: {:.4f}\n".format(
+                tiou_thresholds[threshold_index],
+                test_info["F2@{:.2f}".format(tiou_thresholds[threshold_index])][-1],
+            )
+        )
+    record_file.write("\n")
+    record_file.write("Rc@AVG: {:.4f}\n".format(recall_sum / 5))
+    record_file.write("F2@AVG: {:.4f}\n".format(f2_sum / 5))
+    record_file.write("\n")
+    record_file.write("\n")
+
+    record_file.close()
 
 
 def minmax_norm(act_map, min_val=None, max_val=None):
@@ -135,237 +145,245 @@ def minmax_norm(act_map, min_val=None, max_val=None):
 
     delta = max_val - min_val
     delta[delta <= 0] = 1
-    ret = (act_map - min_val) / delta.detach()
+    normalized = (act_map - min_val) / delta.detach()
 
-    ret[ret > 1] = 1
-    ret[ret < 0] = 0
+    normalized[normalized > 1] = 1
+    normalized[normalized < 0] = 0
 
-    return ret
+    return normalized
 
 
 def nms(proposals, thresh):
-    # 非极大值抑制（NMS）。调用方已按类别分组，单次只处理一种情感。
-    # 输入每行为 [class_id, score, start_seconds, end_seconds]。
-    # 按 score 降序保留候选，将与已选候选重叠达到阈值的候选删掉；
-    # 不平均边界、不拼接区间，直接返回保留下来的原候选。
+    # 对同一类别执行非极大值抑制（NMS）。每轮保留得分最高的片段，
+    # 剔除时间交并比达到阈值的其余片段，保留原始起止时间。
     proposals = np.array(proposals)
-    x1 = proposals[:, 2]
-    x2 = proposals[:, 3]
+    starts = proposals[:, 2]
+    ends = proposals[:, 3]
     scores = proposals[:, 1]
 
-    # 连续时间的秒数与评测 tIoU 保持一致。
-    areas = x2 - x1
+    # 起止时间以秒计，片段长度按连续时间计算。
+    durations = ends - starts
     order = scores.argsort()[::-1]
 
-    keep = []
+    kept_proposals = []
     while order.size > 0:
-        i = order[0]
+        best_index = order[0]
 
-        keep.append(proposals[i].tolist())
-        xx1 = np.maximum(x1[i], x1[order[1:]])
-        xx2 = np.minimum(x2[i], x2[order[1:]])
+        kept_proposals.append(proposals[best_index].tolist())
+        overlap_starts = np.maximum(starts[best_index], starts[order[1:]])
+        overlap_ends = np.minimum(ends[best_index], ends[order[1:]])
 
-        inter = np.maximum(0.0, xx2 - xx1)
+        intersection = np.maximum(0.0, overlap_ends - overlap_starts)
 
-        iou = inter / (areas[i] + areas[order[1:]] - inter)
+        temporal_iou = intersection / (durations[best_index] + durations[order[1:]] - intersection)
 
-        # 仅让重叠率低于阈值的候选进入下一轮（等于阈值也会被抑制）。
-        inds = np.where(iou < thresh)[0]
-        order = order[inds + 1]
-        
-    return keep
+        # 剩余索引相对于排序列表的第二项，映射回原列表时加 1。
+        remaining_indices = np.where(temporal_iou < thresh)[0]
+        order = order[remaining_indices + 1]
+
+    return kept_proposals
 
 
 def set_seed(seed):
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
-    torch.backends.cudnn.deterministic=True
-    torch.backends.cudnn.benchmark=False
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
-def extract_region_feat(seq, embeded_feature): 
-    '''
-    Extract region features.
-    Input: seq:[0,1,1,0,...,0,1,1,0] embeded_feature: [T,F]
-    Output: feature list:[[T1,F],[T2,F],...]
-    '''
+
+def extract_region_feat(seq, embeded_feature):
+    """从时间掩码的跳变位置提取连续前景片段，每个片段保留全部特征维度。"""
     seq_diff = seq[1:] - seq[:-1]
-    range_idx = torch.nonzero(seq_diff).squeeze(1)
-    range_idx = range_idx.cpu().data.numpy().tolist()
-    if len(range_idx) == 0:
+    boundaries = torch.nonzero(seq_diff).squeeze(1)
+    boundaries = boundaries.cpu().data.numpy().tolist()
+    if len(boundaries) == 0:
         return
-    if seq_diff[range_idx[0]] != 1:
-        range_idx = [-1] + range_idx
-    if seq_diff[range_idx[-1]] != -1:
-        range_idx = range_idx + [seq_diff.shape[0] - 1]
+    if seq_diff[boundaries[0]] != 1:
+        boundaries = [-1] + boundaries
+    if seq_diff[boundaries[-1]] != -1:
+        boundaries = boundaries + [seq_diff.shape[0] - 1]
 
-    feature_lsts = []
-    idx = []
-    for i in range(len(range_idx) // 2):
-        if range_idx[2 * i + 1] - range_idx[2 * i] < 1:
+    region_features = []
+    region_bounds = []
+    for region_index in range(len(boundaries) // 2):
+        if boundaries[2 * region_index + 1] - boundaries[2 * region_index] < 1:
             continue
-        feature_lsts.append(embeded_feature[range_idx[2 * i] + 1:range_idx[2 * i + 1] + 1].clone())
-        idx.append([range_idx[2 * i] + 1, range_idx[2 * i + 1] + 1])
-    return feature_lsts
+        region_features.append(
+            embeded_feature[boundaries[2 * region_index] + 1 : boundaries[2 * region_index + 1] + 1].clone()
+        )
+        region_bounds.append([boundaries[2 * region_index] + 1, boundaries[2 * region_index + 1] + 1])
+    return region_features
+
+
 def save_config(config, file_path):
-    fo = open(file_path, "w")
-    fo.write("Configurtaions:\n")
-    fo.write(str(config))
-    fo.close()
+    config_file = open(file_path, "w")
+    config_file.write("Configurtaions:\n")
+    config_file.write(str(config))
+    config_file.close()
 
 
 def feature_sampling(features, start, end, num_divide):
     step = (end - start) / num_divide
 
-    feature_lst = features.new_zeros((num_divide, features.shape[1]))
-    for i in range(num_divide):
-        start_point = int(start + step * i)
-        end_point = int(start + step * (i+1))
-        
+    sampled_features = features.new_zeros((num_divide, features.shape[1]))
+    for bin_index in range(num_divide):
+        start_point = int(start + step * bin_index)
+        end_point = int(start + step * (bin_index + 1))
+
         if start_point >= end_point:
             end_point += 1
 
-        sample_id = np.random.randint(start_point, end_point)
+        sample_index = np.random.randint(start_point, end_point)
 
-        feature_lst[i] = features[sample_id]
+        sampled_features[bin_index] = features[sample_index]
 
-    return feature_lst.mean(dim=0)
+    return sampled_features.mean(dim=0)
 
 
 def get_oic_score(cas_sigmoid_fuse, start, end, delta=0.25):
     length = end - start + 1
 
-    inner_score = torch.mean(cas_sigmoid_fuse[start:end+1])
-    
-    outer_s = max(0, int(start - delta * length))
-    outer_e = min(int(cas_sigmoid_fuse.shape[0] - 1), int(end + delta * length))
+    inner_score = torch.mean(cas_sigmoid_fuse[start : end + 1])
 
-    outer_seg = list(range(outer_s, start)) + list(range(end + 1, outer_e + 1))
+    outer_start = max(0, int(start - delta * length))
+    outer_end = min(int(cas_sigmoid_fuse.shape[0] - 1), int(end + delta * length))
 
-    if len(outer_seg) == 0:
+    outer_indices = list(range(outer_start, start)) + list(range(end + 1, outer_end + 1))
+
+    if len(outer_indices) == 0:
         outer_score = 0
     else:
-        outer_score = torch.mean(cas_sigmoid_fuse[outer_seg])
+        outer_score = torch.mean(cas_sigmoid_fuse[outer_indices])
 
     return inner_score - outer_score
 
 
 def select_seed_act_score(cas_sigmoid_fuse, point_anno):
-    point_anno_agnostic = point_anno.max(dim=2)[0]
-    bkg_seed = torch.zeros_like(point_anno_agnostic)
-    act_seed = point_anno.clone().detach()
+    point_strength = point_anno.max(dim=2)[0]
+    background_seeds = torch.zeros_like(point_strength)
+    foreground_seeds = point_anno.clone().detach()
 
-    bkg_thresh = 0.95
-    bkg_score = cas_sigmoid_fuse[:,:,-1]
+    background_threshold = 0.95
+    background_scores = cas_sigmoid_fuse[:, :, -1]
 
-    for b in range(point_anno.shape[0]):
-        act_idx = torch.nonzero(point_anno_agnostic[b]).squeeze(1) # index of point
-        if act_idx.numel() == 0:
+    for batch_index in range(point_anno.shape[0]):
+        points = torch.nonzero(point_strength[batch_index]).squeeze(1)
+        if points.numel() == 0:
             continue
-        """ most left """
-        if act_idx[0] > 0:
-            bkg_score_tmp = bkg_score[b,:act_idx[0]]
-            idx_tmp = bkg_seed[b,:act_idx[0]]
-            idx_tmp[bkg_score_tmp >= bkg_thresh] = bkg_score_tmp.max().detach()
+        # 首个标注点左侧优先选高置信背景，若权重不足则以背景峰值为界。
+        if points[0] > 0:
+            local_scores = background_scores[batch_index, : points[0]]
+            local_seeds = background_seeds[batch_index, : points[0]]
+            local_seeds[local_scores >= background_threshold] = local_scores.max().detach()
 
-            if idx_tmp.sum() >= 1:
-                start_index = idx_tmp.nonzero().squeeze(1)[-1]
-                idx_tmp[:start_index] = bkg_score_tmp.max().detach()
+            if local_seeds.sum() >= 1:
+                start_index = local_seeds.nonzero().squeeze(1)[-1]
+                local_seeds[:start_index] = local_scores.max().detach()
             else:
-                max_index = bkg_score_tmp.argmax(dim=0)
-                idx_tmp[:max_index+1] = bkg_score_tmp.max().detach()
+                peak_index = local_scores.argmax(dim=0)
+                local_seeds[: peak_index + 1] = local_scores.max().detach()
 
-            """ pseudo action point selection """
-            for j in range(act_idx[0] - 1, -1, -1):
-                if bkg_score[b][j] <= torch.max(cas_sigmoid_fuse[b][j][:-1]) and bkg_seed[b][j] < 1:
-                    act_seed[b, j] = cas_sigmoid_fuse[b, j]
-                    # act_anno[b, j] = act_anno[b, act_idx[0]]
+            # 从首个标注点向左扩展前景，直到背景占优或遇到确定的背景种子。
+            for time_index in range(points[0] - 1, -1, -1):
+                if (
+                    background_scores[batch_index][time_index]
+                    <= torch.max(cas_sigmoid_fuse[batch_index][time_index][:-1])
+                    and background_seeds[batch_index][time_index] < 1
+                ):
+                    foreground_seeds[batch_index, time_index] = cas_sigmoid_fuse[batch_index, time_index]
                 else:
                     break
 
-        """ most right """
-        if act_idx[-1] < (point_anno.shape[1] - 1):
-            bkg_score_tmp = bkg_score[b,act_idx[-1]+1:]
-            idx_tmp = bkg_seed[b,act_idx[-1]+1:]
-            idx_tmp[bkg_score_tmp >= bkg_thresh] = bkg_score_tmp.max().detach()
+        # 末个标注点右侧按相同规则确定背景区域。
+        if points[-1] < (point_anno.shape[1] - 1):
+            local_scores = background_scores[batch_index, points[-1] + 1 :]
+            local_seeds = background_seeds[batch_index, points[-1] + 1 :]
+            local_seeds[local_scores >= background_threshold] = local_scores.max().detach()
 
-            if idx_tmp.sum() >= 1:
-                start_index = idx_tmp.nonzero().squeeze(1)[0]
-                idx_tmp[start_index:] = bkg_score_tmp.max().detach()
+            if local_seeds.sum() >= 1:
+                start_index = local_seeds.nonzero().squeeze(1)[0]
+                local_seeds[start_index:] = local_scores.max().detach()
             else:
-                max_index = bkg_score_tmp.argmax(dim=0)
-                idx_tmp[max_index:] = bkg_score_tmp.max().detach()
+                peak_index = local_scores.argmax(dim=0)
+                local_seeds[peak_index:] = local_scores.max().detach()
 
-            """ pseudo action point selection """
-            for j in range(act_idx[-1] + 1, point_anno.shape[1]):
-                if bkg_score[b][j] <= torch.max(cas_sigmoid_fuse[b][j][:-1]) and bkg_seed[b][j] < 1:
-                    act_seed[b, j] = cas_sigmoid_fuse[b, j]
-                    # act_anno[b, j] = act_anno[b, act_idx[-1]]
+            # 从末个标注点向右扩展前景。
+            for time_index in range(points[-1] + 1, point_anno.shape[1]):
+                if (
+                    background_scores[batch_index][time_index]
+                    <= torch.max(cas_sigmoid_fuse[batch_index][time_index][:-1])
+                    and background_seeds[batch_index][time_index] < 1
+                ):
+                    foreground_seeds[batch_index, time_index] = cas_sigmoid_fuse[batch_index, time_index]
                 else:
                     break
-            
-        """ between two instances """
-        for i in range(len(act_idx) - 1):
-            if act_idx[i+1] - act_idx[i] <= 1:
+
+        # 相邻标注点之间先找背景，权重充足时填充首尾背景种子之间的空隙。
+        for point_index in range(len(points) - 1):
+            if points[point_index + 1] - points[point_index] <= 1:
                 continue
 
-            bkg_score_tmp = bkg_score[b,act_idx[i]+1:act_idx[i+1]] #B T 1
-            idx_tmp = bkg_seed[b,act_idx[i]+1:act_idx[i+1]] #B T C+1
-            idx_tmp[bkg_score_tmp >= bkg_thresh] = bkg_score_tmp.max().detach()
+            local_scores = background_scores[batch_index, points[point_index] + 1 : points[point_index + 1]]
+            local_seeds = background_seeds[batch_index, points[point_index] + 1 : points[point_index + 1]]
+            local_seeds[local_scores >= background_threshold] = local_scores.max().detach()
 
-            if idx_tmp.sum() >= 2: # 多个背景点
-                start_index = idx_tmp.nonzero().squeeze(1)[0]
-                end_index = idx_tmp.nonzero().squeeze(1)[-1]
-                idx_tmp[start_index+1:end_index] = bkg_score_tmp.max().detach()                                   
+            if local_seeds.sum() >= 2:
+                start_index = local_seeds.nonzero().squeeze(1)[0]
+                end_index = local_seeds.nonzero().squeeze(1)[-1]
+                local_seeds[start_index + 1 : end_index] = local_scores.max().detach()
             else:
-                max_index = bkg_score_tmp.argmax(dim=0)
-                idx_tmp[max_index] = bkg_score_tmp.max().detach()
+                peak_index = local_scores.argmax(dim=0)
+                local_seeds[peak_index] = local_scores.max().detach()
 
-            """ pseudo action point selection """
-            #右边
-            for j in range(act_idx[i] + 1, act_idx[i+1]): # 两个point实例之间
-                if bkg_score[b][j] <= torch.max(cas_sigmoid_fuse[b][j][:-1]) and bkg_seed[b][j] < 1: # 背景点小于point实例的分数
-                    act_seed[b, j] = cas_sigmoid_fuse[b, j]
-                    # act_anno[b, j] = act_anno[b, act_idx[i]]
+            # 从左侧标注点向右搜索前景。
+            for time_index in range(points[point_index] + 1, points[point_index + 1]):
+                if (
+                    background_scores[batch_index][time_index]
+                    <= torch.max(cas_sigmoid_fuse[batch_index][time_index][:-1])
+                    and background_seeds[batch_index][time_index] < 1
+                ):
+                    foreground_seeds[batch_index, time_index] = cas_sigmoid_fuse[batch_index, time_index]
                 else:
                     break
-            #左边
-            for j in range(act_idx[i+1] - 1, act_idx[i], -1):
-                if bkg_score[b][j] <= torch.max(cas_sigmoid_fuse[b][j][:-1]) and bkg_seed[b][j] < 1:
-                    act_seed[b, j] = cas_sigmoid_fuse[b, j]
-                    # act_anno[b, j] = act_anno[b, act_idx[i+1]]
+            # 从右侧标注点向左搜索前景。
+            for time_index in range(points[point_index + 1] - 1, points[point_index], -1):
+                if (
+                    background_scores[batch_index][time_index]
+                    <= torch.max(cas_sigmoid_fuse[batch_index][time_index][:-1])
+                    and background_seeds[batch_index][time_index] < 1
+                ):
+                    foreground_seeds[batch_index, time_index] = cas_sigmoid_fuse[batch_index, time_index]
                 else:
                     break
-    return act_seed, bkg_seed
+    return foreground_seeds, background_seeds
+
+
 def gaussian_smoothing(S, r=0.25):
-   
-    B, T, C = S.shape
-    t = torch.arange(T, device=S.device).float()
-    kernel = torch.exp(-((t[:, None] - t[None, :]) ** 2) / (2 * r ** 2)) / torch.sqrt(2 * torch.tensor(3.1415926, device=S.device) * r ** 2)
+
+    batch_size, time_steps, num_classes = S.shape
+    positions = torch.arange(time_steps, device=S.device).float()
+    kernel = torch.exp(-((positions[:, None] - positions[None, :]) ** 2) / (2 * r**2)) / torch.sqrt(
+        2 * torch.tensor(3.1415926, device=S.device) * r**2
+    )
     kernel = kernel.clamp(min=1e-5)
-    kernel = kernel / kernel.sum(dim=1, keepdim=True)  # 归一化
-    smoothed_S = torch.zeros_like(S)
-    for b in range(B):
-        for c in range(C):
-            smoothed_S[b, :, c] = torch.matmul(kernel, S[b, :, c].unsqueeze(-1)).squeeze(-1)
-    smoothed_S = smoothed_S.clamp(min=1e-5)
-    return smoothed_S
-def BSPG(point_labels, sentiment_scores=None, window_size=7, beta=0.6,
-         background_threshold=0.95):
-    """Generate the boundary-aware pseudo label from Eq. (7)--(8).
+    kernel = kernel / kernel.sum(dim=1, keepdim=True)
+    smoothed_scores = torch.zeros_like(S)
+    for batch_index in range(batch_size):
+        for class_index in range(num_classes):
+            smoothed_scores[batch_index, :, class_index] = torch.matmul(
+                kernel, S[batch_index, :, class_index].unsqueeze(-1)
+            ).squeeze(-1)
+    smoothed_scores = smoothed_scores.clamp(min=1e-5)
+    return smoothed_scores
 
-    ``point_labels`` contains only the annotated sentiment points and has
-    shape ``[B, T, C]``.  The returned pseudo label has an additional
-    non-sentiment channel and shape ``[B, T, C+1]``.
 
-    Around an annotated point ``t_p``, Eq. (7) gives
+def BSPG(point_labels, sentiment_scores=None, window_size=7, beta=0.6, background_threshold=0.95):
+    """在点标注附近生成带背景通道的伪标签，将 [B, T, C] 扩展为 [B, T, C+1]。
 
-        g_t = eta + (1-eta) * (1 - |t-t_p| / h), with h=window_size and eta=beta.
-
-    The sentiment class receives ``g_t`` and the non-sentiment class receives
-    ``1-g_t``.  Following Eq. (8), a location whose predicted non-sentiment
-    confidence exceeds ``background_threshold`` is kept as non-sentiment.
-    Overlapping windows are merged by retaining the strongest class target.
+    以标注时刻 t_p 为中心，窗口半径 h 取 window_size，边缘权重 eta 取 beta。
+    目标类别的权重 g_t = eta + (1 - eta) × (1 - |t - t_p| / h)，重叠时逐类取最大值。
+    窗口内的背景权重为 1 减去最强前景权重。若预测背景分数达到阈值，该位置只保留背景。
     """
     if point_labels.ndim != 3:
         raise ValueError("point_labels must have shape [B,T,C]")
@@ -376,16 +394,10 @@ def BSPG(point_labels, sentiment_scores=None, window_size=7, beta=0.6,
         raise ValueError("beta must be in [0,1]")
 
     batch_size, time_steps, num_classes = point_labels.shape
-    pseudo_labels = point_labels.new_zeros(
-        (batch_size, time_steps, num_classes + 1)
-    )
-    supervised_window = torch.zeros(
-        (batch_size, time_steps), dtype=torch.bool, device=point_labels.device
-    )
+    pseudo_labels = point_labels.new_zeros((batch_size, time_steps, num_classes + 1))
+    supervised_window = torch.zeros((batch_size, time_steps), dtype=torch.bool, device=point_labels.device)
 
-    # A point annotation is represented by the dominant class value (0.9 in
-    # the released labels).  Values such as 0.1 are label smoothing entries,
-    # not additional annotated points.
+    # 标注类别的权重为 0.9，用 0.5 作阈值可排除其余类别的平滑值 0.1。
     point_strength, point_class = point_labels.max(dim=-1)
     point_mask = point_strength > 0.5
 
@@ -396,9 +408,7 @@ def BSPG(point_labels, sentiment_scores=None, window_size=7, beta=0.6,
             start = max(0, point_index - h)
             stop = min(time_steps, point_index + h + 1)
             offsets = torch.arange(start, stop, device=point_labels.device)
-            g_t = eta + (1.0 - eta) * (
-                1.0 - (offsets - point_index).abs().to(point_labels.dtype) / h
-            )
+            g_t = eta + (1.0 - eta) * (1.0 - (offsets - point_index).abs().to(point_labels.dtype) / h)
             supervised_window[batch_index, start:stop] = True
             pseudo_labels[batch_index, start:stop, class_index] = torch.maximum(
                 pseudo_labels[batch_index, start:stop, class_index], g_t
@@ -410,9 +420,7 @@ def BSPG(point_labels, sentiment_scores=None, window_size=7, beta=0.6,
     if sentiment_scores is not None:
         if sentiment_scores.shape != pseudo_labels.shape:
             raise ValueError("sentiment_scores must have shape [B,T,C+1]")
-        confident_background = (
-            (sentiment_scores[..., -1] >= background_threshold) & supervised_window
-        )
+        confident_background = (sentiment_scores[..., -1] >= background_threshold) & supervised_window
         pseudo_labels[..., :-1] = pseudo_labels[..., :-1].masked_fill(
             confident_background.unsqueeze(-1), 0.0
         )
@@ -427,22 +435,24 @@ def BSPG(point_labels, sentiment_scores=None, window_size=7, beta=0.6,
 
 @torch.no_grad()
 def merge_bspg_foreground(act_seed, bkg_seed, point_labels, scores):
-    """Experimental local BSPG augmentation of legacy dynamic pseudo labels.
+    """将局部平滑结果合入动态伪标签。
 
-    Keep distant dynamic seeds and annotated soft labels unchanged. Only merge
-    foreground smoothing; do not turn unobserved times into zero supervision.
-    This hybrid is not a literal implementation of paper Eq. (8).
+    只在未标注且有平滑前景响应的位置更新前景并清除背景。
+    保留原始标注点的软标签和窗口外的动态伪标签。
     """
     h, eta = 7, 0.6
-    g_smooth = BSPG(point_labels, scores.detach(), window_size=h, beta=eta,
-                    background_threshold=0.95)
+    smoothed_labels = BSPG(
+        point_labels, scores.detach(), window_size=h, beta=eta, background_threshold=0.95
+    )
     annotated = point_labels.gt(0.5).any(dim=-1)
-    support = g_smooth[..., :-1].gt(0).any(dim=-1) & ~annotated
-    merged = act_seed.clone()
-    foreground = torch.maximum(act_seed[..., :-1], g_smooth[..., :-1])
-    merged[..., :-1] = torch.where(support.unsqueeze(-1), foreground,
-                                   act_seed[..., :-1])
-    merged[..., -1] = torch.where(support, torch.zeros_like(merged[..., -1]),
-                                  merged[..., -1])
-    background = bkg_seed.clone().masked_fill(support, 0)
-    return merged, background
+    smoothing_mask = smoothed_labels[..., :-1].gt(0).any(dim=-1) & ~annotated
+    merged_seeds = act_seed.clone()
+    foreground_targets = torch.maximum(act_seed[..., :-1], smoothed_labels[..., :-1])
+    merged_seeds[..., :-1] = torch.where(
+        smoothing_mask.unsqueeze(-1), foreground_targets, act_seed[..., :-1]
+    )
+    merged_seeds[..., -1] = torch.where(
+        smoothing_mask, torch.zeros_like(merged_seeds[..., -1]), merged_seeds[..., -1]
+    )
+    background_seeds = bkg_seed.clone().masked_fill(smoothing_mask, 0)
+    return merged_seeds, background_seeds

@@ -1,4 +1,4 @@
-"""Build the self-contained CPU notebook without embedding upstream files or weights."""
+"""生成 CPU 推理笔记本，运行时再读取上游源码和权重。"""
 import json
 from build_notebooks import ROOT, notebook, bundle
 

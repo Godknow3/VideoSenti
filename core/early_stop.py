@@ -1,4 +1,5 @@
-"""Stop sustained localization collapse; plateau alone is not a stop condition."""
+"""遇到非有限指标或定位性能持续大幅下降时停止训练。"""
+
 import math
 
 
@@ -12,10 +13,10 @@ def collapse_reason(history, start_step=400, patience=3):
         return None
     if len(history) <= patience:
         return None
-    prior, recent = history[:-patience], history[-patience:]
-    for key, absolute_drop in (('map', .02), ('recall', .10)):
-        best = max(row[key] for row in prior)
-        threshold = min(best - absolute_drop, best * .8)
-        if all(row[key] <= threshold for row in recent):
+    earlier_metrics, recent_metrics = history[:-patience], history[-patience:]
+    for key, absolute_drop in (('map', 0.02), ('recall', 0.10)):
+        prior_best = max(row[key] for row in earlier_metrics)
+        collapse_threshold = min(prior_best - absolute_drop, prior_best * 0.8)
+        if all(row[key] <= collapse_threshold for row in recent_metrics):
             return 'sustained_' + key + '_collapse'
     return None
