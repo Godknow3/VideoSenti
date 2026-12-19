@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VideoSenti · 时间轴实验</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1080px;background:#f3f5f7;color:#172f47;font:16px/1.6 "Microsoft YaHei",sans-serif;padding:24px}
+header,h2{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1,h2,p{margin:6px 0}h1{font-size:28px}h2{font-size:19px}small,p{color:#465f73;font-size:14px}
+section{background:white;border:1px solid #d5dfe8;border-radius:14px;padding:16px 24px;margin:14px 0}
+select,button{font:inherit;color:inherit;border:1px solid #bccddd;border-radius:6px;padding:4px 10px;background:#fff;max-width:100%;cursor:pointer}
+button:hover{background:#ecf4fd}strong{color:#046d68}input{width:100%;accent-color:#086b73}
+.row{display:grid;grid-template-columns:105px repeat(3,1fr);gap:6px;align-items:center;margin:7px 0}
+.row span{text-align:center;padding:6px;border-radius:6px;background:#edf2f8;font-weight:bold;font-variant-numeric:tabular-nums}
+.row .old{background:#fce6d8;color:#9c4119}.row .new{background:#cff2eb;color:#056359}
+.track{position:relative;height:20px;background:#eef3f6;border-radius:3px}
+.line{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:6px;font-size:14px;margin:3px 0}
+.bar{height:100%;position:absolute;border-radius:3px;min-width:1px}.p{background:#04786e}.n{background:#bc513d}
+#ticks{display:flex;justify-content:space-between;margin-left:116px;font-size:13px}
+.badge{padding:4px 12px;background:#dae6f2;border-radius:12px;font-size:14px}#video{font-size:14px}
+</style>
+<header><h1>VideoSenti · 时间轴实验</h1><b class="badge" id="source">原理演示 · 无模型预测</b></header>
+<section>
+<h2>01　音频窗口如何跨过计算分块？ <button id="jump">跳到分块末尾</button></h2>
+<p>示例序列有 900 步，从 0 开始编号，每块最多 600 步。拖动滑块观察前一步、当前步和后一步。</p>
+<input aria-label="当前步" id="step" type="range" min="0" max="899" value="599">
+<div class="row" id="a">块内循环<span></span><span></span><span></span></div>
+<div class="row" id="b">连续窗口<span></span><span></span><span></span></div>
+<p id="explain"></p>
+</section>
+<section>
+<h2>02　插值后，时间网格有多密？ <label>示例帧率 <select id="fps"><option>24</option><option>25</option><option selected>30</option><option>60</option></select> fps</label></h2>
+<div class="row" id="grid">网格间隔<span></span><span></span><span></span></div>
+<p>按代码中每步 16 帧、原长度与输入长度相等的情况计算。间隔 = 16 ÷ 帧率 ÷ 倍率。插值细化候选边界，原视频帧数不变。</p>
+</section>
+<label>读取已有实验的 demo.html　<input type="file" id="archive" accept=".html" style="width:auto"></label>
+<section id="result" hidden>
+<h2>03　标注与预测 <select id="video" aria-label="选择视频"></select></h2>
+<p id="desc"></p><div id="timeline"></div><div id="ticks"></div>
+<p>横轴为秒，范围取标注和预测的最大结束时间。绿色为正向，红色为负向。按得分显示前十个候选，悬停查看区间。诊断值仅用于选例。</p>
+</section>
+<script id="payload" type="application/json">null</script>
+<script>
+const el=id=>document.getElementById(id);
+function update(){
+ const t=Number(el('step').value), start=Math.floor(t/600)*600,end=Math.min(899,start+599);
+ const a=[t===start?end:t-1,t,t===end?start:t+1],b=[Math.max(0,t-1),t,Math.min(899,t+1)];
+ for(const id of ['a','b']) Array.from(el(id).children).forEach((s,i)=>{
+  s.textContent=(id==='a'?a:b)[i];s.className=a[i]===b[i]?'':id==='a'?'old':'new';
+ });
+ el('explain').textContent=a[0]===b[0]&&a[2]===b[2]?'当前位置在块内，两种窗口相同。':
+  t===0||t===899?'视频边缘缺少邻居，连续窗口重复边缘位置。':'分块边界处，块内循环跳回本块另一端，连续窗口保留时间相邻的特征。';
+ Array.from(el('grid').children).forEach((s,i)=>{const k=[1,4,24][i];s.textContent=k+'×  '+(16000/Number(el('fps').value)/k).toFixed(2)+' ms'});
+}
+el('step').oninput=el('fps').onchange=update;el('jump').onclick=()=>{el('step').value=599;update()};update();
+el('archive').onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;
+ const doc=new DOMParser().parseFromString(await f.text(),'text/html');
+ const payload=JSON.parse(doc.querySelector('#payload')?.textContent||'null');
+ if(!payload?.cases?.length){alert('请选择含有评测结果的 demo.html');return}
+ render(payload);
+};
+render(JSON.parse(el('payload').textContent));
+function render(data){
+el('video').replaceChildren();
+if(data){
+ el('result').hidden=false;el('source').textContent=data.run;
+ data.cases.forEach((c,i)=>el('video').add(new Option(c.video,i)));
+ function plot(){
+ const c=data.cases[Number(el('video').value)], box=el('timeline');box.replaceChildren();
+ const max=Math.max(0.01,...c.items.map(x=>x.segment[1]));
+ el('desc').textContent='同类最佳时间交并比的标注均值 '+c.mean_best_tiou.toFixed(3)+'　候选总数 '+c.proposals;
+ for(const x of c.items){
+ const row=document.createElement('div'),title=document.createElement('span'),tr=document.createElement('div'),bar=document.createElement('div');
+ const [lo,hi]=x.segment.map(Number);row.className='line';tr.className='track';bar.className='bar '+x.label;
+ title.textContent=(x.rank?'预测 '+x.rank:'标注')+' · '+(x.label==='p'?'正向':'负向');
+ bar.style.left=100*lo/max+'%';bar.style.width=100*(hi-lo)/max+'%';bar.title=lo.toFixed(2)+' – '+hi.toFixed(2)+' s'+(x.rank?'  得分 '+x.score.toFixed(4):'');
+ tr.append(bar);row.append(title,tr);box.append(row);
+ }
+ el('ticks').replaceChildren(...[0,.25,.5,.75,1].map(f=>{const t=document.createElement('span');t.textContent=(max*f).toFixed(1);return t}));
+ }
+ el('video').onchange=plot;plot();
+}
+}</script></html>
